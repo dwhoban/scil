@@ -110,3 +110,22 @@ pub fn version(reference: &str, commit: &str) -> String {
         _ => format!("{reference} ({short})"),
     }
 }
+
+/// Feeds download events to a bar whose total grows as files are found.
+pub fn on_download(bar: &indicatif::ProgressBar) -> impl Fn(scil_core::Download) {
+    move |event| match event {
+        scil_core::Download::Needed(files) => bar.set_length(bar.length().unwrap_or(0) + files as u64),
+        scil_core::Download::Done => bar.inc(1),
+    }
+}
+
+/// Says how many links were made in each agent's directory.
+pub fn links<'a>(links: impl Iterator<Item = &'a std::path::PathBuf>, dry_run: bool) -> String {
+    let mut dirs: std::collections::BTreeMap<_, usize> = std::collections::BTreeMap::new();
+    links.filter_map(|link| link.parent()).for_each(|dir| *dirs.entry(dir).or_default() += 1);
+    let verb = if dry_run { "would link" } else { "linked" };
+    let line = |(dir, count): (&std::path::Path, usize)| {
+        format!("{verb} {count} skill{} into {}\n", if count == 1 { "" } else { "s" }, dir.display())
+    };
+    dirs.into_iter().map(line).collect()
+}

@@ -1,5 +1,7 @@
 mod add;
 mod browse;
+mod install;
+mod list;
 mod output;
 mod picker;
 mod prompt;
@@ -47,6 +49,11 @@ enum Command {
     Browse(browse::BrowseArgs),
     /// Install skills from a repository
     Add(add::AddArgs),
+    /// Install everything the lock file records, such as after cloning a project
+    Install(install::InstallArgs),
+    /// Show installed skills
+    #[command(visible_alias = "ls")]
+    List(list::ListArgs),
     /// Bring installed skills up to date
     Update(update::UpdateArgs),
     /// Remove installed skills
@@ -95,6 +102,8 @@ async fn main() -> ExitCode {
         Ok(app) => match &cli.command {
             Command::Browse(args) => browse::run(&app, args).await,
             Command::Add(args) => add::run(&app, args).await,
+            Command::Install(args) => install::run(&app, args).await,
+            Command::List(args) => list::run(&app, args),
             Command::Update(args) => update::run(&app, args).await,
             Command::Remove(args) => remove::run(&app, args),
         },

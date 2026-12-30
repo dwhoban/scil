@@ -52,7 +52,8 @@ pub fn run(app: &App, args: &RemoveArgs) -> Result<ExitCode> {
     if args.skills.is_empty() && !app.interactive() {
         bail!("name the skills to remove, or owner/repo for all skills from there");
     }
-    let (location, mut entries) = args.scope.installed(app, &args.skills, "Remove from this project or globally?")?;
+    let (location, mut entries) =
+        args.scope.installed(app, &args.skills, Some("Remove from this project or globally?"))?;
     if args.skills.is_empty() {
         let index = installed_index(&location, &entries);
         let picked = picker::pick(&index, "Remove which skills?", "nothing was removed")?;

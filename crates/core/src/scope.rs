@@ -11,6 +11,9 @@ pub enum Scope {
     Global,
 }
 
+/// Where the real copies of skills live, relative to the project or home directory.
+pub const SKILLS_DIR: &str = ".agents/skills";
+
 /// Where one scope keeps its skills and lock file.
 #[derive(Debug, Clone)]
 pub struct Location {
@@ -29,7 +32,7 @@ impl Location {
     }
 
     pub fn skills_dir(&self) -> PathBuf {
-        self.root.join(".agents/skills")
+        self.root.join(SKILLS_DIR)
     }
 
     pub fn lock_path(&self) -> PathBuf {

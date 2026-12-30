@@ -36,6 +36,10 @@ pub enum Error {
     BadLock { path: PathBuf, reason: String },
     #[error("unknown agent `{name}`. Supported: {supported}")]
     UnknownAgent { name: String, supported: String },
+    #[error("{0} only supports project skills")]
+    ProjectOnly(String),
+    #[error("`{0}` does not match the lock file, so it was not installed")]
+    LockMismatch(String),
     #[error("could not find a home directory")]
     NoHome,
     #[error("{}: {source}", .path.display())]

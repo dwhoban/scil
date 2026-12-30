@@ -36,17 +36,28 @@ impl ScopeArgs {
         }
     }
 
-    /// Finds the installed skills that `selectors` name, or all of them if there are none, and the
-    /// scope they are in. Asks, or fails, if both scopes have them.
-    pub fn installed(&self, app: &App, selectors: &[String], question: &str) -> Result<(Location, Vec<LockEntry>)> {
+    /// The places to look in: the named scope, or both.
+    pub fn places(&self, app: &App) -> Result<Vec<Location>> {
         let (project, global) = locations(app)?;
-        let places = match self.named() {
+        Ok(match self.named() {
             Some(Scope::Project) => vec![project],
             Some(Scope::Global) => vec![global],
             // In the home directory both are the same place.
             None if project.root == global.root => vec![global],
             None => vec![project, global],
-        };
+        })
+    }
+
+    /// Finds the installed skills that `selectors` name, or all of them if there are none, and the
+    /// scope they are in. If both scopes have them, asks `question` or fails; without a question,
+    /// the project wins.
+    pub fn installed(
+        &self,
+        app: &App,
+        selectors: &[String],
+        question: Option<&str>,
+    ) -> Result<(Location, Vec<LockEntry>)> {
+        let places = self.places(app)?;
         let mut found = Vec::new();
         let mut unknown = None;
         for place in places {
@@ -61,7 +72,9 @@ impl ScopeArgs {
             (0, Some(selector)) => bail!("`{selector}` is not installed"),
             (0, None) => bail!("no skills are installed"),
             (1, _) => Ok(found.remove(0)),
+            _ if question.is_none() => Ok(found.remove(0)),
             _ if app.interactive() => {
+                let question = question.unwrap_or_default();
                 let (global, project) = (found.pop().expect("two places"), found.pop().expect("two places"));
                 let chosen = prompt::scope(question, project.0.clone(), global.0.clone(), Scope::Project)?;
                 Ok(if chosen.scope == Scope::Project { project } else { global })

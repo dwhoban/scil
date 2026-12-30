@@ -12,6 +12,7 @@ fd-lock.workspace = true
 futures.workspace = true
 gix-packetline.workspace = true
 jiff.workspace = true
+pathdiff.workspace = true
 reqwest.workspace = true
 semver.workspace = true
 serde.workspace = true

@@ -2,10 +2,11 @@
 
 use std::fmt;
 
-use anyhow::Result;
-use inquire::Select;
+use anyhow::{Result, anyhow};
+use inquire::{InquireError, MultiSelect, Select};
 use scil_core::{
     index::Skill,
+    install::agents::Agent,
     scope::{Location, Scope},
 };
 
@@ -29,7 +30,7 @@ pub fn copy(copies: Vec<&Skill>) -> Result<&Skill> {
         let note = if skill.preferred { " (suggested)" } else { "" };
         Choice { skill, label: clean(&format!("{}{note}", skill.path)) }
     });
-    Ok(Select::new(&message, choices.collect()).prompt()?.skill)
+    Ok(Select::new(&message, choices.collect()).prompt().map_err(explain)?.skill)
 }
 
 pub fn scope(question: &str, project: Location, global: Location, default: Scope) -> Result<Location> {
@@ -41,5 +42,29 @@ pub fn scope(question: &str, project: Location, global: Location, default: Scope
     }
     let options = vec![Place(project, "Project"), Place(global, "Global")];
     let start = usize::from(default == Scope::Global);
-    Ok(Select::new(question, options).with_starting_cursor(start).prompt()?.0)
+    Ok(Select::new(question, options).with_starting_cursor(start).prompt().map_err(explain)?.0)
+}
+
+/// Chooses which agents get links. All of them are selected at first.
+pub fn agents(present: Vec<&'static Agent>) -> Result<Vec<&'static Agent>> {
+    struct Named(&'static Agent);
+    impl fmt::Display for Named {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.0.name)
+        }
+    }
+    let all: Vec<_> = (0..present.len()).collect();
+    let question = "Also link the skills for these agents? (others can already see them)";
+    let options = present.into_iter().map(Named).collect();
+    let chosen = MultiSelect::new(question, options).with_default(&all).prompt().map_err(explain)?;
+    Ok(chosen.into_iter().map(|named| named.0).collect())
+}
+
+fn explain(error: InquireError) -> anyhow::Error {
+    match error {
+        InquireError::OperationCanceled | InquireError::OperationInterrupted => {
+            anyhow!("cancelled; nothing was changed")
+        }
+        error => error.into(),
+    }
 }

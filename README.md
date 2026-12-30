@@ -8,12 +8,14 @@ scil browse cloudposse/atmos                    # list skills, grouped by plugin
 scil add cloudposse/atmos                       # pick from a list
 scil add cloudposse/atmos#atmos-terraform       # install one
 scil add owner/repo@v1.2.0#skills/name --global # a tag, an exact path, for all projects
+scil list                                       # what is installed, here and globally
+scil install                                    # restore everything in the lock file
 scil update                                     # bring installed skills up to date
 scil remove                                     # pick skills to remove
 scil remove cloudposse/atmos                    # remove everything from one repository
 ```
 
-This is an early version: `browse`, `add`, `update` and `remove` work, for OpenCode and GitHub only.
+This is an early version: it installs from GitHub only.
 
 ## How it works
 
@@ -25,7 +27,11 @@ This is an early version: `browse`, `add`, `update` and `remove` work, for OpenC
   only the files it needs and checks each against its git hash.
 - When two skills share a name, scil shows both and asks.
 - scil never overwrites skills it did not install, or ones you have edited.
+- `install` puts back exactly what the lock file records, and checks every file against it.
 - `update` follows new versions. Skills added with `@ref` stay on that tag, branch or commit.
+- Most agents read `.agents/skills`. For Claude Code and others that do not, scil adds links:
+  pass `--agent claude-code`, or answer the question `add` asks. The full list of agents is in
+  [`agents.toml`](crates/core/src/install/agents.toml).
 - Symlinks inside a skill become copies. Links that leave the repository are skipped.
 
 ## Settings

@@ -399,7 +399,7 @@ async fn mistakes_get_clear_answers() {
     let run = world.scil(&["add", "o/r#zzz", "--json"]);
     assert!(run.code == 1 && run.json()["error"].as_str().unwrap().contains("no skill `zzz`"), "{run:?}");
     let run = world.scil(&["add", "o/r#a", "--agent", "nope"]);
-    assert!(run.code == 1 && run.stderr.contains("Supported: opencode"), "{run:?}");
+    assert!(run.code == 1 && run.stderr.contains("Supported: adal"), "{run:?}");
 }
 
 const A2: &str = "---\nname: a\ndescription: Does more\n---\n";
@@ -535,4 +535,115 @@ async fn a_hostile_lock_file_cannot_reach_outside() {
     }
     assert_eq!(world.scil(&["remove", "o/r", "--force"]).code, 1);
     assert!(world.project().join("src").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn install_restores_a_fresh_clone_from_the_lock_file() {
+    let world = World::new().await;
+    world.publish(C1, &repo()).await;
+    world.scil(&["add", "o/r#a", "--skill", "b", "--agent", "claude-code"]);
+    world.scil(&["add", "o/r#b", "--global"]);
+    let lock = world.lock(&world.project());
+    let skills = world.project().join(".agents/skills");
+    let read = |file: &str| fs::read_to_string(skills.join(file)).unwrap();
+    fs::remove_dir_all(&skills).unwrap();
+    fs::remove_dir_all(world.project().join(".claude")).unwrap();
+    fs::remove_dir_all(world.home().join(".cache")).unwrap();
+
+    // The repository has moved on, but the lock file has not.
+    world.publish(C2, &[File("skills/a/SKILL.md", "100644", A2)]).await;
+    world.contents(C1, &repo()).await;
+    let dry = world.scil(&["install", "--dry-run"]);
+    assert!(dry.stdout.contains("would install 2 skills") && !skills.exists(), "{dry:?}");
+    let run = world.scil(&["install"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    assert_eq!((read("a/SKILL.md").as_str(), read("a/more/shared.md").as_str()), (A, "shared"));
+    assert_eq!(fs::read_to_string(world.project().join(".claude/skills/a/SKILL.md")).unwrap(), A);
+    assert_eq!(world.lock(&world.project()), lock);
+
+    // Nothing to do needs no network.
+    world.server.reset().await;
+    let run = world.scil(&["install"]);
+    assert!(run.code == 0 && run.stdout.contains("2 skills were already in place"), "{run:?}");
+
+    fs::write(skills.join("a/SKILL.md"), "mine").unwrap();
+    let run = world.scil(&["install"]);
+    assert!(run.code == 2 && run.stderr.contains("--force") && read("a/SKILL.md") == "mine", "{run:?}");
+    let run = world.scil(&["install", "a", "--force"]);
+    assert!(run.code == 0 && run.stdout.contains("put back a") && read("a/SKILL.md") == A, "{run:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn install_refuses_files_that_do_not_match_the_lock_file() {
+    let world = World::new().await;
+    world.publish(C1, &repo()).await;
+    world.scil(&["add", "o/r#a"]);
+    let path = world.project().join(".agents/skills.lock.json");
+    let lock = fs::read_to_string(&path).unwrap().replace("skills/a", "skills/b");
+    fs::write(&path, lock).unwrap();
+    fs::remove_dir_all(world.project().join(".agents/skills/a")).unwrap();
+    let run = world.scil(&["install"]);
+    assert!(run.code == 1 && run.stderr.contains("does not match the lock file"), "{run:?}");
+    assert!(!world.project().join(".agents/skills/a").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_get_links_that_are_removed_with_the_skill() {
+    let world = World::new().await;
+    world.publish(C1, &repo()).await;
+    let claude = world.project().join(".claude/skills");
+    world.scil(&["add", "o/r#a"]);
+    assert!(!claude.exists(), "links are only made when asked for");
+
+    let run = world.scil(&["add", "o/r#a", "-a", "claude-code", "-a", "codex"]);
+    assert!(run.code == 0 && run.stdout.contains("linked 1 skill into"), "{run:?}");
+    assert_eq!(fs::read_link(claude.join("a")).unwrap(), Path::new("../../.agents/skills/a"));
+    let targets = &world.lock(&world.project())["entries"][0]["targets"];
+    assert_eq!(*targets, json!(["claude-code", "codex", "opencode"]));
+
+    // Something else has the name.
+    fs::create_dir(claude.join("b")).unwrap();
+    let run = world.scil(&["add", "o/r#b", "-a", "claude-code"]);
+    assert!(run.code == 1 && run.stderr.contains("not created by scil"), "{run:?}");
+    assert!(!world.project().join(".agents/skills/b").exists());
+
+    assert_eq!(world.scil(&["remove", "a"]).code, 0);
+    assert!(claude.join("a").symlink_metadata().is_err() && claude.join("b").exists());
+
+    // The user linked the whole directory themselves.
+    fs::remove_dir_all(&claude).unwrap();
+    std::os::unix::fs::symlink("../.agents/skills", &claude).unwrap();
+    let run = world.scil(&["add", "o/r#a", "-a", "claude-code"]);
+    assert!(run.code == 0 && !run.stdout.contains("linked"), "{run:?}");
+    assert_eq!(world.scil(&["remove", "a"]).code, 0);
+
+    let run = world.scil(&["add", "o/r#a", "--global", "-a", "replit"]);
+    assert!(run.code == 1 && run.stderr.contains("only supports project skills"), "{run:?}");
+    let config = world.home().join("elsewhere");
+    let env = [("CLAUDE_CONFIG_DIR", config.to_str().unwrap())];
+    let run = world.scil_with(&["add", "o/r#a", "--global", "-a", "claude-code"], &env);
+    assert_eq!(fs::read_to_string(config.join("skills/a/SKILL.md")).unwrap(), A, "{run:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_shows_both_scopes_and_what_changed() {
+    let world = World::new().await;
+    world.publish(C1, &repo()).await;
+    let run = world.scil(&["list"]);
+    assert!(run.code == 0 && run.stderr.contains("no skills are installed"), "{run:?}");
+    world.scil(&["add", "o/r@main#a", "--skill", "b"]);
+    world.scil(&["add", "o/r#b", "--global"]);
+    let skills = world.project().join(".agents/skills");
+    fs::write(skills.join("a/SKILL.md"), "mine").unwrap();
+    fs::remove_dir_all(skills.join("b")).unwrap();
+    fs::create_dir(skills.join("own")).unwrap();
+    fs::write(skills.join("own/SKILL.md"), "").unwrap();
+
+    let run = world.scil(&["ls"]);
+    let expected = "  o/r, main (1111111), pinned\n    a  changed\n    b  files missing\n  not installed by scil\n    own\n\nGlobal";
+    assert!(run.stdout.contains(expected), "{run:?}");
+    assert!(run.stdout.ends_with("  o/r, default branch (1111111)\n    b\n"), "{run:?}");
+    let report = world.scil(&["ls", "--global", "--json"]).json();
+    assert_eq!((report.as_array().unwrap().len(), &report[0]["skills"][0]["state"]), (1, &json!("installed")));
 }

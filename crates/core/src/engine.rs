@@ -207,24 +207,46 @@ impl Engine {
         skills: &[&Skill],
         on: &dyn Fn(Download),
     ) -> Vec<Result<Package>> {
-        join_all(skills.iter().map(|skill| self.package(snapshot, skill, on))).await
+        join_all(skills.iter().map(|skill| self.package(&snapshot.repo, &snapshot.tree, &skill.name, &skill.path, on)))
+            .await
+    }
+
+    /// Downloads skills exactly as they were at `commit`, given each one's name and path.
+    pub async fn packages_at(
+        &self,
+        repo: &Repo,
+        commit: &str,
+        skills: &[(&str, &str)],
+        on: &dyn Fn(Download),
+    ) -> Result<Vec<Result<Package>>> {
+        if !is_commit(commit) {
+            return Err(Error::RefNotFound { repo: repo.to_string(), reference: commit.to_owned() });
+        }
+        let tree = self.tree_at(repo, commit).await?;
+        Ok(join_all(skills.iter().map(|(name, path)| self.package(repo, &tree, name, path, on))).await)
     }
 
     /// Downloads everything in a skill's directory.
-    async fn package(&self, snapshot: &Snapshot, skill: &Skill, on: &dyn Fn(Download)) -> Result<Package> {
-        let refuse = |reason: String| Error::CannotInstall { name: skill.name.clone(), reason };
-        let repo = &snapshot.repo;
-        let commit = &snapshot.tree.commit;
-        let entries: HashMap<&str, &TreeEntry> = snapshot.tree.entries.iter().map(|e| (e.path.as_str(), e)).collect();
+    async fn package(
+        &self,
+        repo: &Repo,
+        tree: &Tree,
+        name: &str,
+        path: &str,
+        on: &dyn Fn(Download),
+    ) -> Result<Package> {
+        let refuse = |reason: String| Error::CannotInstall { name: name.to_owned(), reason };
+        let commit = &tree.commit;
+        let entries: HashMap<&str, &TreeEntry> = tree.entries.iter().map(|e| (e.path.as_str(), e)).collect();
 
         // Links are replaced by copies of what they point to, so a skill never depends on, or
         // reaches into, anything outside its own directory.
         let mut files: Vec<(String, &TreeEntry)> = Vec::new();
         let mut warnings = Vec::new();
-        let mut queue = vec![(skill.path.clone(), String::new(), 0)];
+        let mut queue = vec![(path.to_owned(), String::new(), 0)];
         while let Some((dir, into, depth)) = queue.pop() {
             let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
-            for entry in &snapshot.tree.entries {
+            for entry in &tree.entries {
                 let Some(inside) = entry.path.strip_prefix(&prefix) else { continue };
                 let destination = if into.is_empty() { inside.to_owned() } else { format!("{into}/{inside}") };
                 match entry.kind {
@@ -267,7 +289,7 @@ impl Engine {
             if bytes.starts_with(b"version https://git-lfs.github.com/spec/") {
                 return Err(refuse(format!("{} is stored in Git LFS, which is not supported yet", entry.path)));
             }
-            package.push(&skill.name, path, entry.kind == EntryKind::Exec, bytes)?;
+            package.push(name, path, entry.kind == EntryKind::Exec, bytes)?;
         }
         Ok(package)
     }

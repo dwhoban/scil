@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::Args;
 use futures::future::join_all;
 use scil_core::{
-    Download, Snapshot,
+    Snapshot,
     index::Skill,
     install::{self, Action},
     lock::{LockEntry, Policy},
@@ -80,7 +80,7 @@ impl Outcome {
 
 pub async fn run(app: &App, args: &UpdateArgs) -> Result<ExitCode> {
     let (location, entries) =
-        args.scope.installed(app, &args.skills, "Update this project's skills or the global ones?")?;
+        args.scope.installed(app, &args.skills, Some("Update this project's skills or the global ones?"))?;
 
     // Deleting a skill by hand is a choice, so updating does not bring it back.
     let (present, missing): (Vec<_>, Vec<_>) =
@@ -129,10 +129,7 @@ pub async fn run(app: &App, args: &UpdateArgs) -> Result<ExitCode> {
     }
 
     let progress = output::bar(app, "Downloading", None);
-    let on_download = |event| match event {
-        Download::Needed(files) => progress.set_length(progress.length().unwrap_or(0) + files as u64),
-        Download::Done => progress.inc(1),
-    };
+    let on_download = output::on_download(&progress);
     let packages = join_all(ready.iter().map(async |(snapshot, found)| {
         let skills: Vec<_> = found.iter().map(|(_, skill)| *skill).collect();
         app.engine.packages(snapshot, &skills, &on_download).await

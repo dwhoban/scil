@@ -3,7 +3,7 @@ use std::{path::PathBuf, process::ExitCode};
 use anyhow::{Result, bail};
 use clap::Args;
 use scil_core::{
-    Download, Snapshot,
+    Snapshot,
     index::Skill,
     install::{
         self, Action,
@@ -28,8 +28,8 @@ pub struct AddArgs {
     skills: Vec<String>,
     #[command(flatten)]
     scope: ScopeArgs,
-    /// Agent to install for (repeatable)
-    #[arg(short, long = "agent", env = "SCIL_AGENT", value_delimiter = ',', default_value = "opencode")]
+    /// Agent to install for, such as claude-code (repeatable). Most agents need no more than the default
+    #[arg(short, long = "agent", env = "SCIL_AGENT", value_delimiter = ',')]
     agents: Vec<String>,
     /// Accept the defaults instead of asking
     #[arg(short, long)]
@@ -62,23 +62,23 @@ struct Outcome {
     action: Option<Action>,
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<PathBuf>,
+    /// Links made for agents that do not read `.agents/skills`.
+    links: Vec<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
 
 pub async fn run(app: &App, args: &AddArgs) -> Result<ExitCode> {
-    let agents = args.agents.iter().map(|id| agents::find(id)).collect::<Result<Vec<&Agent>, _>>()?;
+    let named = args.agents.iter().map(|id| agents::find(id)).collect::<Result<Vec<&Agent>, _>>()?;
     let snapshot = output::open(app, &args.source, &|_| {}).await?;
     let skills = choose(app, args, &snapshot)?;
     let location = locate(app, args)?;
+    let agents = if named.is_empty() { default_agents(app, args, &location)? } else { named };
 
     let mut warnings = snapshot.warnings();
     let mut outcomes = Vec::new();
     let progress = output::bar(app, "Downloading", None);
-    let on_download = |event| match event {
-        Download::Needed(files) => progress.set_length(progress.length().unwrap_or(0) + files as u64),
-        Download::Done => progress.inc(1),
-    };
+    let on_download = output::on_download(&progress);
     let packages = app.engine.packages(&snapshot, &skills, &on_download).await;
     progress.finish_and_clear();
 
@@ -97,7 +97,8 @@ pub async fn run(app: &App, args: &AddArgs) -> Result<ExitCode> {
             name: skill.name.clone(),
             source_path: skill.path.clone(),
             action: installed.as_ref().map(|i| i.action),
-            path: installed.map(|i| i.path),
+            path: installed.as_ref().map(|i| i.path.clone()),
+            links: installed.map(|i| i.links).unwrap_or_default(),
             error,
         });
     }
@@ -120,6 +121,20 @@ pub async fn run(app: &App, args: &AddArgs) -> Result<ExitCode> {
         print(&report)
     }
     Ok(code)
+}
+
+/// Most agents read `.agents/skills`, so the only question is whether to link the ones that do not.
+fn default_agents(app: &App, args: &AddArgs, location: &Location) -> Result<Vec<&'static Agent>> {
+    let mut chosen = vec![agents::find(agents::DEFAULT)?];
+    if app.interactive() && !args.yes {
+        let needs_link = |agent: &&Agent| matches!(agent.link_dir(location), Ok(Some(_)));
+        let present = agents::all().iter().filter(|agent| agent.is_present(&app.paths.home));
+        let present: Vec<_> = present.filter(needs_link).collect();
+        if !present.is_empty() {
+            chosen.extend(prompt::agents(present)?);
+        }
+    }
+    Ok(chosen)
 }
 
 fn choose<'a>(app: &App, args: &AddArgs, snapshot: &'a Snapshot) -> Result<Vec<&'a Skill>> {
@@ -203,6 +218,7 @@ fn print(report: &Report) {
         let names: Vec<_> = done.iter().map(|skill| skill.name.as_str()).collect();
         out += &output::list(verb, &names, &format!(" in {}", dir.display()));
     }
+    out += &output::links(report.skills.iter().flat_map(|skill| &skill.links), report.dry_run);
     output::text(&output::clean(&out));
     output::errors(report.skills.iter().filter_map(|skill| skill.error.as_deref()));
     output::warn(&report.warnings);

@@ -1,8 +1,488 @@
-# Agents scil can install for. Paths are relative to the project, or to the home directory.
-# Agents that read .agents/skills themselves need no links.
+# Agents scil can install for, based on the list in https://github.com/vercel-labs/skills (MIT).
+#
+# `project` and `global` are where the agent looks for skills, relative to the project and to the
+# home directory. Agents that read .agents/skills need no links. Without `global`, the agent only
+# has project skills. `home_env` names a variable that moves the global directory's parent.
+# `detect` exists in the home directory when the agent is installed; only agents that need links have it.
+
+[[agent]]
+id = "adal"
+name = "AdaL"
+project = ".adal/skills"
+global = ".adal/skills"
+detect = ".adal"
+
+[[agent]]
+id = "aider-desk"
+name = "AiderDesk"
+project = ".aider-desk/skills"
+global = ".aider-desk/skills"
+detect = ".aider-desk"
+
+[[agent]]
+id = "amp"
+name = "Amp"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "antigravity"
+name = "Antigravity"
+project = ".agents/skills"
+global = ".gemini/config/skills"
+detect = ".gemini/config"
+
+[[agent]]
+id = "antigravity-cli"
+name = "Antigravity CLI"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "astrbot"
+name = "AstrBot"
+project = "data/skills"
+global = ".astrbot/data/skills"
+detect = ".astrbot"
+
+[[agent]]
+id = "augment"
+name = "Augment"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "autohand-code"
+name = "Autohand Code CLI"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "bob"
+name = "IBM Bob"
+project = ".bob/skills"
+global = ".bob/skills"
+detect = ".bob"
+
+[[agent]]
+id = "claude-code"
+name = "Claude Code"
+project = ".claude/skills"
+global = ".claude/skills"
+home_env = "CLAUDE_CONFIG_DIR"
+detect = ".claude"
+
+[[agent]]
+id = "cline"
+name = "Cline"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "codearts-agent"
+name = "CodeArts Agent"
+project = ".codeartsdoer/skills"
+global = ".codeartsdoer/skills"
+detect = ".codeartsdoer"
+
+[[agent]]
+id = "codebuddy"
+name = "CodeBuddy"
+project = ".codebuddy/skills"
+global = ".codebuddy/skills"
+detect = ".codebuddy"
+
+[[agent]]
+id = "codemaker"
+name = "Codemaker"
+project = ".codemaker/skills"
+global = ".codemaker/skills"
+detect = ".codemaker"
+
+[[agent]]
+id = "codestudio"
+name = "Code Studio"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "codex"
+name = "Codex"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "command-code"
+name = "Command Code"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "continue"
+name = "Continue"
+project = ".continue/skills"
+global = ".continue/skills"
+detect = ".continue"
+
+[[agent]]
+id = "cortex"
+name = "Cortex Code"
+project = ".agents/skills"
+global = ".snowflake/cortex/skills"
+detect = ".snowflake/cortex"
+
+[[agent]]
+id = "crush"
+name = "Crush"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "cursor"
+name = "Cursor"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "deepagents"
+name = "Deep Agents"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "devin"
+name = "Devin for Terminal"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "dexto"
+name = "Dexto"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "droid"
+name = "Droid"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "firebender"
+name = "Firebender"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "forgecode"
+name = "ForgeCode"
+project = ".forge/skills"
+global = ".agents/skills"
+detect = ".forge"
+
+[[agent]]
+id = "fx"
+name = "fx"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "gemini-cli"
+name = "Gemini CLI"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "github-copilot"
+name = "GitHub Copilot"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "goose"
+name = "Goose"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "grok"
+name = "Grok Build"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "hermes-agent"
+name = "Hermes Agent"
+project = ".agents/skills"
+global = ".hermes/skills"
+home_env = "HERMES_HOME"
+detect = ".hermes"
+
+[[agent]]
+id = "inference-sh"
+name = "inference.sh"
+project = ".inferencesh/skills"
+global = ".inferencesh/skills"
+detect = ".inferencesh"
+
+[[agent]]
+id = "jazz"
+name = "Jazz"
+project = ".jazz/skills"
+global = ".agents/skills"
+detect = ".jazz"
+
+[[agent]]
+id = "junie"
+name = "Junie"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "kilo"
+name = "Kilo Code"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "kimchi"
+name = "Kimchi"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "kimi-code-cli"
+name = "Kimi Code CLI"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "kiro-cli"
+name = "Kiro CLI"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "kode"
+name = "Kode"
+project = ".kode/skills"
+global = ".kode/skills"
+detect = ".kode"
+
+[[agent]]
+id = "lingma"
+name = "Lingma"
+project = ".lingma/skills"
+global = ".lingma/skills"
+detect = ".lingma"
+
+[[agent]]
+id = "loaf"
+name = "Loaf"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "mcpjam"
+name = "MCPJam"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "minimax-code"
+name = "MiniMax Code"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "mistral-vibe"
+name = "Mistral Vibe"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "moxby"
+name = "Moxby"
+project = ".moxby/skills"
+global = ".moxby/skills"
+detect = ".moxby"
+
+[[agent]]
+id = "mux"
+name = "Mux"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "neovate"
+name = "Neovate"
+project = ".neovate/skills"
+global = ".neovate/skills"
+detect = ".neovate"
+
+[[agent]]
+id = "ona"
+name = "Ona"
+project = ".agents/skills"
+global = ".ona/skills"
+detect = ".ona"
+
+[[agent]]
+id = "openclaw"
+name = "OpenClaw"
+project = ".agents/skills"
+global = ".openclaw/skills"
+home_env = "OPENCLAW_STATE_DIR"
+detect = ".openclaw"
 
 [[agent]]
 id = "opencode"
 name = "OpenCode"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "openhands"
+name = "OpenHands"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "pi"
+name = "Pi"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "pochi"
+name = "Pochi"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "posit-assistant"
+name = "Posit Assistant"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "promptscript"
+name = "PromptScript"
+project = ".agents/skills"
+
+[[agent]]
+id = "qoder"
+name = "Qoder"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "qoder-cn"
+name = "Qoder CN"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "qwen-code"
+name = "Qwen Code"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "reasonix"
+name = "Reasonix"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "replit"
+name = "Replit"
+project = ".agents/skills"
+
+[[agent]]
+id = "roo"
+name = "Roo Code"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "rovodev"
+name = "Rovo Dev"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "sarvam-code"
+name = "Sarvam Code"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "tabnine-cli"
+name = "Tabnine CLI"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "terramind"
+name = "Terramind"
+project = ".terramind/skills"
+global = ".terramind/skills"
+detect = ".terramind"
+
+[[agent]]
+id = "tinycloud"
+name = "Tinycloud"
+project = ".tinycloud/skills"
+global = ".tinycloud/skills"
+detect = ".tinycloud"
+
+[[agent]]
+id = "trae"
+name = "Trae"
+project = ".trae/skills"
+global = ".trae/skills"
+detect = ".trae"
+
+[[agent]]
+id = "trae-cn"
+name = "Trae CN"
+project = ".trae/skills"
+global = ".trae-cn/skills"
+detect = ".trae-cn"
+
+[[agent]]
+id = "warp"
+name = "Warp"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "windsurf"
+name = "Windsurf"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "zcode"
+name = "ZCode"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "zed"
+name = "Zed"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "zencoder"
+name = "Zencoder"
+project = ".agents/skills"
+global = ".agents/skills"
+
+[[agent]]
+id = "zenflow"
+name = "Zenflow"
 project = ".agents/skills"
 global = ".agents/skills"

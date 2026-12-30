@@ -1,6 +1,7 @@
 //! Puts skills on disk and records them in the lock file.
 
 pub mod agents;
+mod links;
 
 use std::{
     collections::BTreeMap,
@@ -123,6 +124,32 @@ pub enum Action {
 pub struct Installed {
     pub action: Action,
     pub path: PathBuf,
+    /// Links made for agents that do not read `.agents/skills`.
+    pub links: Vec<PathBuf>,
+}
+
+/// How an installed skill compares to its lock file entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Installed,
+    Changed,
+    Missing,
+}
+
+pub fn state(location: &Location, entry: &LockEntry) -> Result<State> {
+    let target = location.skills_dir().join(&entry.name);
+    match fs::symlink_metadata(&target) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(State::Missing),
+        Err(e) => Err(Error::io(&target)(e)),
+        Ok(meta) if meta.is_dir() && installed_hash(&target)? == entry.content_hash => Ok(State::Installed),
+        Ok(_) => Ok(State::Changed),
+    }
+}
+
+/// The agents an entry is for. Skips any that only a newer scil knows.
+fn entry_agents(entry: &LockEntry) -> Vec<&'static Agent> {
+    entry.targets.iter().filter_map(|id| agents::find(id).ok()).collect()
 }
 
 /// Installs one skill. With `dry_run`, makes every check and decision but changes nothing.
@@ -168,8 +195,10 @@ pub fn install(
         }
         (Ok(_), _) => return Err(Error::NotOurs(target)),
     };
+    let links = links::plan(location, &skill.name, agents)?;
     if dry_run {
-        return Ok(Installed { action, path: target });
+        let links = links.into_iter().filter(|link| !link.exists).map(|link| link.path).collect();
+        return Ok(Installed { action, path: target, links });
     }
 
     let mut targets: Vec<_> = previous.map(|e| e.targets.clone()).unwrap_or_default();
@@ -193,12 +222,17 @@ pub fn install(
     };
     lock.upsert(entry);
 
+    let mut made = Vec::new();
+    let mut commit = || {
+        made = links::create(&links)?;
+        lock.write(&lock_path).inspect_err(|_| links::undo(&made))
+    };
     if action == Action::Keep {
-        lock.write(&lock_path)?;
+        commit()?;
     } else {
-        replace_dir(&target, package, || lock.write(&lock_path))?;
+        replace_dir(&target, package, commit)?;
     }
-    Ok(Installed { action, path: target })
+    Ok(Installed { action, path: target, links: made })
 }
 
 /// Like [`install`], for a skill that is already installed. If its files would not change, neither
@@ -218,6 +252,51 @@ pub fn update(
         return Ok(checked);
     }
     install(location, snapshot, skill, package, &[], state_dir, false)
+}
+
+/// Puts back a skill, and its links, exactly as the lock file records it. `package` is only needed
+/// if the files are missing, or changed and `force` is set. A dry run never needs it.
+pub fn restore(
+    location: &Location,
+    name: &str,
+    package: Option<&Package>,
+    state_dir: &Path,
+    force: bool,
+    dry_run: bool,
+) -> Result<Installed> {
+    let lock_path = location.lock_path();
+    let mut mutex;
+    let _guard;
+    if !dry_run {
+        mutex = open_mutex(state_dir, &lock_path)?;
+        _guard = mutex.write().map_err(Error::io(&lock_path))?;
+    }
+    let lock = LockFile::read(&lock_path)?;
+    let entry = lock.skill(name).ok_or_else(|| Error::NotInstalled(name.to_owned()))?;
+    let path = location.skills_dir().join(name);
+    let action = match state(location, entry)? {
+        State::Installed => Action::Keep,
+        State::Missing => Action::Install,
+        State::Changed if force => Action::Update,
+        State::Changed => return Err(Error::LocallyModified(path)),
+    };
+    let links = links::plan(location, name, &entry_agents(entry))?;
+    if dry_run {
+        let links = links.into_iter().filter(|link| !link.exists).map(|link| link.path).collect();
+        return Ok(Installed { action, path, links });
+    }
+    let mut made = Vec::new();
+    let mut commit = || {
+        made = links::create(&links)?;
+        Ok(())
+    };
+    if action == Action::Keep {
+        commit()?;
+    } else {
+        let package = package.filter(|package| package.hash() == entry.content_hash);
+        replace_dir(&path, package.ok_or_else(|| Error::LockMismatch(name.to_owned()))?, commit)?;
+    }
+    Ok(Installed { action, path, links: made })
 }
 
 #[derive(Debug)]
@@ -240,16 +319,12 @@ pub fn remove(location: &Location, name: &str, state_dir: &Path, force: bool, dr
     let mut lock = LockFile::read(&lock_path)?;
     let entry = lock.skill(name).ok_or_else(|| Error::NotInstalled(name.to_owned()))?;
     let target = location.skills_dir().join(name);
-    let was_missing = match fs::symlink_metadata(&target) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
-        Err(e) => return Err(Error::io(&target)(e)),
-        Ok(meta) => {
-            if !force && (!meta.is_dir() || installed_hash(&target)? != entry.content_hash) {
-                return Err(Error::LocallyModified(target));
-            }
-            false
-        }
-    };
+    let state = state(location, entry)?;
+    if state == State::Changed && !force {
+        return Err(Error::LocallyModified(target));
+    }
+    let was_missing = state == State::Missing;
+    let agents = entry_agents(entry);
     if !dry_run {
         lock.remove_skill(name);
         if was_missing {
@@ -257,6 +332,7 @@ pub fn remove(location: &Location, name: &str, state_dir: &Path, force: bool, dr
         } else {
             remove_dir(&target, || lock.write(&lock_path))?;
         }
+        links::remove(location, name, &agents)?;
     }
     Ok(Removed { path: target, was_missing })
 }
