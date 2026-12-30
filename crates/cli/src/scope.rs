@@ -1,10 +1,10 @@
 //! Works out which scope a command is about, and which installed skills it means.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::{Args, ValueEnum};
 use scil_core::{
     lock::{LockEntry, LockFile},
-    scope::{Location, Scope},
+    scope::{Location, Scope, locations},
 };
 
 use crate::{App, prompt};
@@ -38,7 +38,7 @@ impl ScopeArgs {
 
     /// The places to look in: the named scope, or both.
     pub fn places(&self, app: &App) -> Result<Vec<Location>> {
-        let (project, global) = locations(app)?;
+        let (project, global) = locations(&app.paths.home)?;
         Ok(match self.named() {
             Some(Scope::Project) => vec![project],
             Some(Scope::Global) => vec![global],
@@ -82,15 +82,6 @@ impl ScopeArgs {
             _ => bail!("installed both for this project and globally; choose with --scope"),
         }
     }
-}
-
-/// The project and global locations.
-pub fn locations(app: &App) -> Result<(Location, Location)> {
-    let cwd = std::env::current_dir().context("could not read the current directory")?;
-    let home = &app.paths.home;
-    // Compare real paths, so a symlinked home is still recognized.
-    let (cwd, home) = (cwd.canonicalize().unwrap_or(cwd), home.canonicalize().unwrap_or_else(|_| home.clone()));
-    Ok((Location::project(&cwd, &home), Location::global(&home)))
 }
 
 /// A selector is a skill's name, or `owner/repo` for everything from there. Fails with the first

@@ -27,6 +27,23 @@ pub fn parse(content: &[u8]) -> Frontmatter {
     }
 }
 
+/// The document without its YAML header.
+pub fn body(content: &str) -> &str {
+    let content = content.trim_start_matches('\u{feff}');
+    let mut lines = content.split_inclusive('\n');
+    if lines.next().is_none_or(|line| line.trim_end() != "---") {
+        return content;
+    }
+    let mut start = content.len() - lines.clone().map(str::len).sum::<usize>();
+    for line in lines {
+        start += line.len();
+        if line.trim_end() == "---" {
+            return &content[start..];
+        }
+    }
+    content
+}
+
 fn header(content: &str) -> Option<String> {
     let mut lines = content.trim_start_matches('\u{feff}').lines();
     if lines.next()?.trim_end() != "---" {
@@ -81,6 +98,19 @@ fn lenient(header: &str) -> Frontmatter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_body() {
+        for (content, expected) in [
+            ("---\na: b\n---\n# Hi\n", "# Hi\n"),
+            ("---\r\na: b\r\n---\r\n# Hi", "# Hi"),
+            ("# Hi\n---\n", "# Hi\n---\n"),
+            ("---\nnever closed", "---\nnever closed"),
+            ("", ""),
+        ] {
+            assert_eq!(body(content), expected);
+        }
+    }
 
     #[test]
     fn reads_folded_text_and_metadata() {

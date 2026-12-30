@@ -13,7 +13,7 @@ use crate::{
 };
 use manifest::{Manifests, Plugin};
 
-const SKILL_FILE: &str = "SKILL.md";
+pub const SKILL_FILE: &str = "SKILL.md";
 /// Skills below these directories are test data, not something to install.
 const FIXTURE_DIRS: &[&str] = &["testdata", "fixtures", "__fixtures__", "test-fixtures", "__tests__", "node_modules"];
 
@@ -121,7 +121,7 @@ pub fn skill_dirs(tree: &Tree) -> impl Iterator<Item = &str> {
     tree.entries.iter().filter(|entry| entry.kind.is_file()).filter_map(|entry| skill_dir(&entry.path))
 }
 
-fn skill_dir(path: &str) -> Option<&str> {
+pub(crate) fn skill_dir(path: &str) -> Option<&str> {
     match path.strip_suffix(SKILL_FILE)? {
         "" => Some(""),
         dir => dir.strip_suffix('/'),

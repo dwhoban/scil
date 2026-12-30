@@ -1,0 +1,196 @@
+//! Brings installed skills up to date.
+
+use std::{cell::Cell, collections::BTreeMap, path::Path};
+
+use futures::future::join_all;
+use serde::Serialize;
+
+use crate::{
+    Download, Engine, Error, Result, Snapshot,
+    index::Skill,
+    install::{self, Action},
+    lock::{LockEntry, Policy},
+    scope::Location,
+    source::SourceSpec,
+    text,
+};
+
+/// Progress worth showing while [`update`] runs.
+#[derive(Debug, Clone, Copy)]
+pub enum Progress {
+    /// Repositories checked for new versions.
+    Checking {
+        done: usize,
+        total: usize,
+    },
+    Downloading(Download),
+    /// Skills compared and, if needed, replaced.
+    Applying {
+        done: usize,
+        total: usize,
+    },
+}
+
+#[derive(Debug, Default)]
+pub struct Report {
+    pub skills: Vec<Outcome>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Outcome {
+    pub name: String,
+    pub source: String,
+    pub status: Status,
+    pub from: Version,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<Version>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Status {
+    Updated,
+    UpToDate,
+    /// In the lock file, but someone deleted the files.
+    Missing,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Version {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub commit: String,
+}
+
+impl Outcome {
+    fn new(entry: &LockEntry, status: Status) -> Self {
+        let from = Version { reference: entry.reference.clone(), commit: entry.commit.clone() };
+        Self { name: entry.name.clone(), source: entry.source.id.clone(), status, from, to: None, error: None }
+    }
+
+    fn failed(entry: &LockEntry, error: impl ToString) -> Self {
+        Self { error: Some(error.to_string()), ..Self::new(entry, Status::Failed) }
+    }
+
+    /// Such as `tdd  v1.0.0 → v1.1.0`.
+    pub fn summary(&self) -> String {
+        let show = |version: &Version| text::version(&version.reference, &version.commit);
+        let to = self.to.as_ref().map(|to| format!(" → {}", show(to))).unwrap_or_default();
+        format!("{}  {}{to}", self.name, show(&self.from))
+    }
+}
+
+/// Updates `entries`. With `dry_run`, finds out what would change but changes nothing.
+pub async fn update(
+    engine: &Engine,
+    location: &Location,
+    entries: Vec<LockEntry>,
+    state_dir: &Path,
+    dry_run: bool,
+    on: &dyn Fn(Progress),
+) -> Report {
+    // Deleting a skill by hand is a choice, so updating does not bring it back.
+    let (present, missing): (Vec<_>, Vec<_>) =
+        entries.into_iter().partition(|entry| location.skills_dir().join(&entry.name).symlink_metadata().is_ok());
+    let mut outcomes: Vec<_> = missing.iter().map(|entry| Outcome::new(entry, Status::Missing)).collect();
+    let mut warnings = Vec::new();
+
+    let mut sources: BTreeMap<(String, Option<String>), Vec<LockEntry>> = BTreeMap::new();
+    for entry in present {
+        let pinned = (entry.policy == Policy::Pin).then(|| entry.reference.clone());
+        sources.entry((entry.source.id.to_lowercase(), pinned)).or_default().push(entry);
+    }
+
+    let (checked, total) = (Cell::new(0), sources.len());
+    on(Progress::Checking { done: 0, total });
+    let snapshots = join_all(sources.values().map(async |entries| {
+        let snapshot = open(engine, &entries[0]).await;
+        checked.set(checked.get() + 1);
+        on(Progress::Checking { done: checked.get(), total });
+        snapshot
+    }));
+    let snapshots = snapshots.await;
+
+    let mut ready: Vec<(&Snapshot, Vec<(&LockEntry, &Skill)>)> = Vec::new();
+    for (entries, snapshot) in sources.values().zip(&snapshots) {
+        match snapshot {
+            Err(error) => outcomes.extend(entries.iter().map(|entry| Outcome::failed(entry, error))),
+            Ok(snapshot) => {
+                warnings.extend(snapshot.stale.iter().map(|stale| format!("{}: {stale}", snapshot.repo)));
+                let mut found = Vec::new();
+                for entry in entries {
+                    match locate(snapshot, entry) {
+                        Some(skill) => found.push((entry, skill)),
+                        None => {
+                            let version = text::version(&snapshot.reference, &snapshot.tree.commit);
+                            let error = format!(
+                                "{} {version} no longer has `{}`; it was left alone",
+                                snapshot.repo, entry.name
+                            );
+                            outcomes.push(Outcome::failed(entry, error));
+                        }
+                    }
+                }
+                ready.push((snapshot, found));
+            }
+        }
+    }
+
+    let on_download = |download| on(Progress::Downloading(download));
+    let packages = join_all(ready.iter().map(async |(snapshot, found)| {
+        let skills: Vec<_> = found.iter().map(|(_, skill)| *skill).collect();
+        engine.packages(snapshot, &skills, &on_download).await
+    }));
+    let packages = packages.await;
+
+    let (mut done, total) = (0, ready.iter().map(|(_, found)| found.len()).sum());
+    for ((snapshot, found), packages) in ready.into_iter().zip(packages) {
+        for ((entry, skill), package) in found.into_iter().zip(packages) {
+            on(Progress::Applying { done, total });
+            // Lets whoever is showing the progress do so.
+            tokio::task::yield_now().await;
+            let result = package.and_then(|package| {
+                let updated = install::update(location, snapshot, skill, &package, state_dir, dry_run)?;
+                Ok((updated.action, package.warnings))
+            });
+            done += 1;
+            outcomes.push(match result {
+                Err(error) => Outcome::failed(entry, error),
+                Ok((Action::Keep, _)) => Outcome::new(entry, Status::UpToDate),
+                Ok((_, mut found)) => {
+                    warnings.append(&mut found);
+                    let to = Version { reference: snapshot.reference.clone(), commit: snapshot.tree.commit.clone() };
+                    Outcome { to: Some(to), ..Outcome::new(entry, Status::Updated) }
+                }
+            });
+        }
+    }
+    outcomes.sort_by(|a, b| a.name.cmp(&b.name));
+    Report { skills: outcomes, warnings }
+}
+
+async fn open(engine: &Engine, entry: &LockEntry) -> Result<Snapshot> {
+    if entry.source.kind != "github" {
+        let reason = format!("`{}` sources need a newer scil", entry.source.kind);
+        return Err(Error::CannotInstall { name: entry.name.clone(), reason });
+    }
+    let source: SourceSpec = entry.source.id.parse()?;
+    let reference = (entry.policy == Policy::Pin).then_some(entry.reference.as_str());
+    engine.open(&source.repo, reference, &|_| {}).await
+}
+
+/// Finds an installed skill in a newer commit: at the same path, or by name if it moved.
+fn locate<'a>(snapshot: &'a Snapshot, entry: &LockEntry) -> Option<&'a Skill> {
+    let index = &snapshot.index;
+    let mut all = index.skills().map(|(_, skill)| skill).chain(index.hidden.iter().map(|hidden| &hidden.skill));
+    let same_path = all.find(|skill| skill.path == entry.source.path && skill.name == entry.name);
+    same_path.or_else(|| match index.find(&entry.name).as_slice() {
+        [only] if only.name == entry.name => Some(only),
+        _ => None,
+    })
+}

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/cli"]
+members = ["crates/core", "crates/tui", "crates/cli"]
 resolver = "3"
 
 [workspace.package]
@@ -10,12 +10,13 @@ publish = false
 
 [workspace.dependencies]
 scil-core = { path = "crates/core" }
+scil-tui = { path = "crates/tui" }
 
 anyhow = "1"
 blake3 = "1"
 clap = { version = "4", features = ["derive", "env"] }
 etcetera = "0.11"
-crossterm = "0.29"
+crossterm = { version = "0.29", features = ["event-stream"] }
 fd-lock = "4"
 futures = "0.3"
 gix-packetline = { version = "0.24", features = ["blocking-io"] }
@@ -23,7 +24,7 @@ indicatif = "0.18"
 inquire = { version = "0.9", default-features = false, features = ["crossterm"] }
 jiff = "1"
 nucleo-matcher = "0.3"
-ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "unstable-rendered-line-info"] }
 pathdiff = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["charset", "gzip", "http2", "rustls", "system-proxy"] }
 semver = "1"
@@ -35,6 +36,7 @@ tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 toml = "1"
+tui-markdown = { version = "0.3", default-features = false }
 url = "2"
 walkdir = "3"
 

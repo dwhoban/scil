@@ -4,6 +4,7 @@ Find and install agent skills from any GitHub repository, for one project or for
 Say it like "skill".
 
 ```bash
+scil                                            # open the full-screen app
 scil browse cloudposse/atmos                    # list skills, grouped by plugin
 scil add cloudposse/atmos                       # pick from a list
 scil add cloudposse/atmos#atmos-terraform       # install one
@@ -33,6 +34,12 @@ This is an early version: it installs from GitHub only.
   pass `--agent claude-code`, or answer the question `add` asks. The full list of agents is in
   [`agents.toml`](crates/core/src/install/agents.toml).
 - Symlinks inside a skill become copies. Links that leave the repository are skipped.
+
+## Full-screen app
+
+`scil` on its own shows your project and global skills beside a preview of each one. Press `o` to
+open a repository, `space` to select skills or whole groups, `i` to install, `u` to check for
+updates, `x` to remove, `/` to filter and `?` for every key. It asks before changing anything.
 
 ## Settings
 

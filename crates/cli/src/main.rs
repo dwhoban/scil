@@ -3,7 +3,6 @@ mod browse;
 mod install;
 mod list;
 mod output;
-mod picker;
 mod prompt;
 mod remove;
 mod scope;
@@ -12,7 +11,7 @@ mod update;
 use std::{io::IsTerminal, process::ExitCode};
 
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use scil_core::{
     Engine,
     source::github::GitHub,
@@ -24,13 +23,15 @@ const EXIT_USAGE: u8 = 64;
 const EXIT_PARTIAL: u8 = 2;
 
 /// Find, install and manage agent skills from any repository.
+///
+/// Without a command, scil opens a full-screen app.
 #[derive(Parser)]
-#[command(name = "scil", version, arg_required_else_help = true)]
+#[command(name = "scil", version)]
 struct Cli {
     #[command(flatten)]
     global: GlobalArgs,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Args)]
@@ -100,12 +101,19 @@ async fn main() -> ExitCode {
     };
     let result = match App::new(&cli.global) {
         Ok(app) => match &cli.command {
-            Command::Browse(args) => browse::run(&app, args).await,
-            Command::Add(args) => add::run(&app, args).await,
-            Command::Install(args) => install::run(&app, args).await,
-            Command::List(args) => list::run(&app, args),
-            Command::Update(args) => update::run(&app, args).await,
-            Command::Remove(args) => remove::run(&app, args),
+            None if app.interactive() && std::io::stdout().is_terminal() => {
+                scil_tui::run(app.engine, app.paths).await.map(|()| ExitCode::SUCCESS)
+            }
+            None => {
+                let _ = Cli::command().print_help();
+                Ok(EXIT_USAGE.into())
+            }
+            Some(Command::Browse(args)) => browse::run(&app, args).await,
+            Some(Command::Add(args)) => add::run(&app, args).await,
+            Some(Command::Install(args)) => install::run(&app, args).await,
+            Some(Command::List(args)) => list::run(&app, args),
+            Some(Command::Update(args)) => update::run(&app, args).await,
+            Some(Command::Remove(args)) => remove::run(&app, args),
         },
         Err(error) => Err(error),
     };

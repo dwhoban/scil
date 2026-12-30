@@ -9,15 +9,12 @@ use scil_core::{
         self, Action,
         agents::{self, Agent},
     },
-    scope::{Location, Scope, project_root},
+    scope::{Location, Scope, default_scope, locations},
     source::SourceSpec,
 };
 use serde::Serialize;
 
-use crate::{
-    App, output, picker, prompt,
-    scope::{self, ScopeArgs},
-};
+use crate::{App, output, prompt, scope::ScopeArgs};
 
 #[derive(Args)]
 pub struct AddArgs {
@@ -147,7 +144,7 @@ fn choose<'a>(app: &App, args: &AddArgs, snapshot: &'a Snapshot) -> Result<Vec<&
         if !ask {
             bail!("name a skill, as in {0}#<skill>. `scil browse {0}` lists them", snapshot.repo);
         }
-        let picked = picker::pick(&snapshot.index, "Which skills?", "nothing was installed")?;
+        let picked = scil_tui::pick(&snapshot.index, "Which skills?", "nothing was installed")?;
         if picked.is_empty() {
             bail!("nothing selected");
         }
@@ -189,10 +186,8 @@ fn choose<'a>(app: &App, args: &AddArgs, snapshot: &'a Snapshot) -> Result<Vec<&
 }
 
 fn locate(app: &App, args: &AddArgs) -> Result<Location> {
-    let (project, global) = scope::locations(app)?;
-    let cwd = std::env::current_dir()?;
-    let in_project = project_root(&cwd.canonicalize().unwrap_or(cwd), &global.root).is_some();
-    let default = if in_project { Scope::Project } else { Scope::Global };
+    let (project, global) = locations(&app.paths.home)?;
+    let default = default_scope(&project, &global);
     let scope = match args.scope.named() {
         Some(scope) => scope,
         None if app.interactive() && !args.yes => {

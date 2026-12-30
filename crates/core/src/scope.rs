@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::{Error, Result};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
@@ -38,6 +40,22 @@ impl Location {
     pub fn lock_path(&self) -> PathBuf {
         self.root.join(".agents/skills.lock.json")
     }
+}
+
+/// The project and global locations, seen from the current directory. They are the same place in the
+/// home directory.
+pub fn locations(home: &Path) -> Result<(Location, Location)> {
+    let cwd = std::env::current_dir().map_err(Error::io("."))?;
+    // Compare real paths, so a symlinked home is still recognized.
+    let (cwd, home) = (cwd.canonicalize().unwrap_or(cwd), home.canonicalize().unwrap_or_else(|_| home.to_owned()));
+    Ok((Location::project(&cwd, &home), Location::global(&home)))
+}
+
+/// The scope to suggest: the project when inside one.
+pub fn default_scope(project: &Location, global: &Location) -> Scope {
+    let is_project =
+        project.root != global.root && (project.root.join(".git").exists() || project.root.join(".agents").is_dir());
+    if is_project { Scope::Project } else { Scope::Global }
 }
 
 /// The nearest directory with a `.git` or `.agents`. The home directory never counts, because its

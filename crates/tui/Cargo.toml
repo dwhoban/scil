@@ -1,0 +1,22 @@
+[package]
+name = "scil-tui"
+license.workspace = true
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crossterm.workspace = true
+futures.workspace = true
+nucleo-matcher.workspace = true
+ratatui.workspace = true
+scil-core.workspace = true
+tokio.workspace = true
+tui-markdown.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -200,6 +200,14 @@ impl Engine {
         Ok(found)
     }
 
+    /// Reads a skill's SKILL.md, for a preview.
+    pub async fn skill_file(&self, snapshot: &Snapshot, skill: &Skill) -> Result<String> {
+        let entry = snapshot.tree.entries.iter().find(|e| index::skill_dir(&e.path) == Some(skill.path.as_str()));
+        let entry = entry.ok_or_else(|| Error::NotInstalled(skill.name.clone()))?;
+        let files = self.fetch(&snapshot.repo, &snapshot.tree.commit, &[entry], &|_| {}).await?;
+        Ok(String::from_utf8_lossy(&files[&entry.sha]).into_owned())
+    }
+
     /// Downloads several skills at once. The results are in the order of `skills`.
     pub async fn packages(
         &self,

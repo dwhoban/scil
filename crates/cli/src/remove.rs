@@ -3,14 +3,12 @@ use std::{path::PathBuf, process::ExitCode};
 use anyhow::{Result, bail};
 use clap::Args;
 use scil_core::{
-    index::{Group, GroupKind, Index, Skill},
-    install,
-    lock::LockEntry,
+    install, library,
     scope::{Location, Scope},
 };
 use serde::Serialize;
 
-use crate::{App, output, picker, scope::ScopeArgs};
+use crate::{App, output, scope::ScopeArgs};
 
 #[derive(Args)]
 pub struct RemoveArgs {
@@ -55,8 +53,8 @@ pub fn run(app: &App, args: &RemoveArgs) -> Result<ExitCode> {
     let (location, mut entries) =
         args.scope.installed(app, &args.skills, Some("Remove from this project or globally?"))?;
     if args.skills.is_empty() {
-        let index = installed_index(&location, &entries);
-        let picked = picker::pick(&index, "Remove which skills?", "nothing was removed")?;
+        let index = library::index(&location, &entries);
+        let picked = scil_tui::pick(&index, "Remove which skills?", "nothing was removed")?;
         entries.retain(|entry| picked.iter().any(|skill| skill.name == entry.name));
     }
 
@@ -86,33 +84,6 @@ pub fn run(app: &App, args: &RemoveArgs) -> Result<ExitCode> {
         print(&report, &location);
     }
     Ok(code)
-}
-
-/// Installed skills, grouped by where they came from, for the picker.
-fn installed_index(location: &Location, entries: &[LockEntry]) -> Index {
-    let mut index = Index::default();
-    for entry in entries {
-        let missing = !location.skills_dir().join(&entry.name).exists();
-        let skill = Skill {
-            name: entry.name.clone(),
-            description: missing.then(|| "The files are already gone; only the lock file entry is left.".into()),
-            path: entry.source.path.clone(),
-            category: None,
-            duplicate: false,
-            preferred: false,
-        };
-        match index.groups.iter_mut().find(|group| group.name == entry.source.id) {
-            Some(group) => group.skills.push(skill),
-            None => index.groups.push(Group {
-                name: entry.source.id.clone(),
-                kind: GroupKind::Directory,
-                path: String::new(),
-                description: None,
-                skills: vec![skill],
-            }),
-        }
-    }
-    index
 }
 
 fn print(report: &Report, location: &Location) {
