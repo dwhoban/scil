@@ -51,3 +51,7 @@ python3 -I scripts/bench.py --npx 3             # live timings against npx skill
 
 `fixtures/` holds file lists and skill headers from four real repositories. Refresh one with
 `scripts/record-fixture.py`.
+
+## License
+
+[Apache-2.0](LICENSE). The recorded files in `fixtures/` keep [their own licenses](fixtures/README.md).
