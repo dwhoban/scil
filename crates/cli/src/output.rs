@@ -1,0 +1,112 @@
+use std::io::Write;
+
+use scil_core::{Event, Result as CoreResult, Snapshot, index};
+use serde::Serialize;
+
+use crate::App;
+
+/// Writes to stdout, staying quiet if the reader (such as `head`) has gone away.
+pub fn text(text: &str) {
+    let _ = std::io::stdout().write_all(text.as_bytes());
+}
+
+pub fn json(value: &impl Serialize) {
+    let mut json = serde_json::to_string_pretty(value).expect("output serializes");
+    json.push('\n');
+    text(&json);
+}
+
+/// Removes control characters, so text from a repository cannot send commands to the terminal.
+pub fn clean(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control() || *c == '\n').collect()
+}
+
+pub fn warn(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("warning: {}", clean(warning));
+    }
+}
+
+/// Opens a repository, showing how many skills it has as soon as that is known.
+pub async fn open(app: &App, spec: &scil_core::source::SourceSpec, on: &dyn Fn(Event<'_>)) -> CoreResult<Snapshot> {
+    let spinner =
+        if app.show_progress() { indicatif::ProgressBar::new_spinner() } else { indicatif::ProgressBar::hidden() };
+    spinner.enable_steady_tick(std::time::Duration::from_millis(80));
+    spinner.set_message(format!("Listing {}", spec.repo));
+    let progress = |event: Event<'_>| {
+        if let Event::Listed(tree) = event {
+            spinner.set_message(format!("Reading {} skills", index::skill_dirs(tree).count()));
+        }
+        on(event);
+    };
+    let snapshot = app.engine.open(&spec.repo, spec.reference.as_deref(), &progress).await;
+    spinner.finish_and_clear();
+    snapshot
+}
+
+/// A progress bar that is visible at once. Without a `total` it stays empty until one is set.
+pub fn bar(app: &App, message: &'static str, total: Option<u64>) -> indicatif::ProgressBar {
+    if !app.show_progress() {
+        return indicatif::ProgressBar::hidden();
+    }
+    let style = indicatif::ProgressStyle::with_template("{spinner} {msg} [{bar:30}] {pos}/{len}");
+    let bar =
+        indicatif::ProgressBar::no_length().with_style(style.expect("the template is valid").progress_chars("=> "));
+    bar.set_message(message);
+    if let Some(total) = total {
+        bar.set_length(total);
+    }
+    bar.enable_steady_tick(std::time::Duration::from_millis(80));
+    bar.tick();
+    bar
+}
+
+/// "installed x in ..." for one item, or a count and one line each for more.
+pub fn list(verb: &str, items: &[&str], place: &str) -> String {
+    match items {
+        [] => String::new(),
+        [only] => format!("{verb} {only}{place}\n"),
+        _ => {
+            let lines: String = items.iter().map(|item| format!("  {item}\n")).collect();
+            format!("{verb} {} skills{place}\n{lines}", items.len())
+        }
+    }
+}
+
+/// Prints each different error once, since one unreachable repository can fail many skills.
+pub fn errors<'a>(errors: impl Iterator<Item = &'a str>) {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for error in errors {
+        match counts.iter_mut().find(|(seen, _)| *seen == error) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((error, 1)),
+        }
+    }
+    for (error, count) in counts {
+        let times = if count > 1 { format!(" ({count} skills)") } else { String::new() };
+        eprintln!("error: {}{times}", clean(error));
+    }
+}
+
+/// Success, failure, or partial success.
+pub fn exit_code(succeeded: impl Iterator<Item = bool>) -> std::process::ExitCode {
+    let (good, bad): (Vec<bool>, Vec<bool>) = succeeded.partition(|ok| *ok);
+    match (good.len(), bad.len()) {
+        (_, 0) => std::process::ExitCode::SUCCESS,
+        (0, _) => std::process::ExitCode::FAILURE,
+        _ => crate::EXIT_PARTIAL.into(),
+    }
+}
+
+/// A short name for a version: its tag or branch, and the commit unless a version tag says enough.
+pub fn version(reference: &str, commit: &str) -> String {
+    let short = commit.get(..7).unwrap_or(commit);
+    let is_version =
+        reference.trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit()) && reference.contains('.');
+    match reference {
+        "HEAD" => format!("default branch ({short})"),
+        _ if is_version => reference.to_owned(),
+        _ if commit.starts_with(reference) => short.to_owned(),
+        _ => format!("{reference} ({short})"),
+    }
+}

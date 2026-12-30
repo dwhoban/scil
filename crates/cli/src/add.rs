@@ -1,0 +1,209 @@
+use std::{path::PathBuf, process::ExitCode};
+
+use anyhow::{Result, bail};
+use clap::Args;
+use scil_core::{
+    Download, Snapshot,
+    index::Skill,
+    install::{
+        self, Action,
+        agents::{self, Agent},
+    },
+    scope::{Location, Scope, project_root},
+    source::SourceSpec,
+};
+use serde::Serialize;
+
+use crate::{
+    App, output, picker, prompt,
+    scope::{self, ScopeArgs},
+};
+
+#[derive(Args)]
+pub struct AddArgs {
+    /// owner/repo#skill, owner/repo@ref#skill or a GitHub URL. Name a copy by its path: owner/repo#skills/name
+    source: SourceSpec,
+    /// Another skill to install from the same repository (repeatable)
+    #[arg(short = 'k', long = "skill", value_name = "NAME")]
+    skills: Vec<String>,
+    #[command(flatten)]
+    scope: ScopeArgs,
+    /// Agent to install for (repeatable)
+    #[arg(short, long = "agent", env = "SCIL_AGENT", value_delimiter = ',', default_value = "opencode")]
+    agents: Vec<String>,
+    /// Accept the defaults instead of asking
+    #[arg(short, long)]
+    yes: bool,
+    /// Show what would change without changing it
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Report {
+    source: String,
+    #[serde(rename = "ref")]
+    reference: String,
+    commit: String,
+    scope: Scope,
+    lock_file: PathBuf,
+    dry_run: bool,
+    skills: Vec<Outcome>,
+    warnings: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Outcome {
+    name: String,
+    source_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action: Option<Action>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+pub async fn run(app: &App, args: &AddArgs) -> Result<ExitCode> {
+    let agents = args.agents.iter().map(|id| agents::find(id)).collect::<Result<Vec<&Agent>, _>>()?;
+    let snapshot = output::open(app, &args.source, &|_| {}).await?;
+    let skills = choose(app, args, &snapshot)?;
+    let location = locate(app, args)?;
+
+    let mut warnings = snapshot.warnings();
+    let mut outcomes = Vec::new();
+    let progress = output::bar(app, "Downloading", None);
+    let on_download = |event| match event {
+        Download::Needed(files) => progress.set_length(progress.length().unwrap_or(0) + files as u64),
+        Download::Done => progress.inc(1),
+    };
+    let packages = app.engine.packages(&snapshot, &skills, &on_download).await;
+    progress.finish_and_clear();
+
+    let progress = output::bar(app, "Installing", Some(skills.len() as u64));
+    for (skill, package) in skills.into_iter().zip(packages) {
+        let result = package.and_then(|mut package| {
+            warnings.append(&mut package.warnings);
+            install::install(&location, &snapshot, skill, &package, &agents, &app.paths.state, args.dry_run)
+        });
+        progress.inc(1);
+        let (installed, error) = match result {
+            Ok(installed) => (Some(installed), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        outcomes.push(Outcome {
+            name: skill.name.clone(),
+            source_path: skill.path.clone(),
+            action: installed.as_ref().map(|i| i.action),
+            path: installed.map(|i| i.path),
+            error,
+        });
+    }
+    progress.finish_and_clear();
+
+    let code = output::exit_code(outcomes.iter().map(|o| o.error.is_none()));
+    let report = Report {
+        source: snapshot.repo.to_string(),
+        reference: snapshot.reference.clone(),
+        commit: snapshot.tree.commit.clone(),
+        scope: location.scope,
+        lock_file: location.lock_path(),
+        dry_run: args.dry_run,
+        skills: outcomes,
+        warnings,
+    };
+    if app.json {
+        output::json(&report)
+    } else {
+        print(&report)
+    }
+    Ok(code)
+}
+
+fn choose<'a>(app: &App, args: &AddArgs, snapshot: &'a Snapshot) -> Result<Vec<&'a Skill>> {
+    let ask = app.interactive() && !args.yes;
+    let selectors: Vec<_> = args.source.skill.iter().chain(&args.skills).collect();
+    if selectors.is_empty() {
+        if snapshot.index.skills().next().is_none() {
+            bail!("{} has no skills", snapshot.repo);
+        }
+        if !ask {
+            bail!("name a skill, as in {0}#<skill>. `scil browse {0}` lists them", snapshot.repo);
+        }
+        let picked = picker::pick(&snapshot.index, "Which skills?", "nothing was installed")?;
+        if picked.is_empty() {
+            bail!("nothing selected");
+        }
+        return Ok(picked);
+    }
+
+    let mut chosen: Vec<&Skill> = Vec::new();
+    for selector in selectors {
+        let mut copies = snapshot.index.find(selector);
+        copies.sort_by_key(|skill| !skill.preferred);
+        let skill = match copies.as_slice() {
+            [] if snapshot.pinned || snapshot.reference == "HEAD" => {
+                bail!("{0} has no skill `{selector}`. `scil browse {0}` lists them", snapshot.repo)
+            }
+            // It may have been added since the last release.
+            [] => bail!(
+                "{0} {1} has no skill `{selector}`. For unreleased skills, use {0}@HEAD#{selector}",
+                snapshot.repo,
+                snapshot.reference
+            ),
+            [only] => *only,
+            _ if ask => prompt::copy(copies)?,
+            [first, ..] if args.yes && first.preferred => {
+                eprintln!("note: {selector} has {} copies; using the suggested one, {}", copies.len(), first.path);
+                *first
+            }
+            _ => {
+                let list: Vec<_> = copies.iter().map(|s| format!("\n  {}#{}", snapshot.repo, s.path)).collect();
+                bail!("{selector} has {} copies. Name one, suggested first:{}", copies.len(), list.concat());
+            }
+        };
+        match chosen.iter().find(|other| other.name == skill.name) {
+            Some(other) if other.path == skill.path => {}
+            Some(_) => bail!("you named more than one copy of {}; only one can be installed", skill.name),
+            None => chosen.push(skill),
+        }
+    }
+    Ok(chosen)
+}
+
+fn locate(app: &App, args: &AddArgs) -> Result<Location> {
+    let (project, global) = scope::locations(app)?;
+    let cwd = std::env::current_dir()?;
+    let in_project = project_root(&cwd.canonicalize().unwrap_or(cwd), &global.root).is_some();
+    let default = if in_project { Scope::Project } else { Scope::Global };
+    let scope = match args.scope.named() {
+        Some(scope) => scope,
+        None if app.interactive() && !args.yes => {
+            return prompt::scope("Install for this project or globally?", project, global, default);
+        }
+        None => default,
+    };
+    if scope == Scope::Project && project.root == global.root {
+        bail!("your home directory is the global scope; use --global");
+    }
+    Ok(if scope == Scope::Project { project } else { global })
+}
+
+fn print(report: &Report) {
+    let verbs = match report.dry_run {
+        false => [(Action::Install, "installed"), (Action::Update, "updated"), (Action::Keep, "already up to date:")],
+        true => [(Action::Install, "would install"), (Action::Update, "would update"), (Action::Keep, "would keep")],
+    };
+    let mut out = String::new();
+    for (action, verb) in verbs {
+        let done: Vec<_> = report.skills.iter().filter(|skill| skill.action == Some(action)).collect();
+        let Some(dir) = done.first().and_then(|skill| skill.path.as_ref()?.parent()) else { continue };
+        let names: Vec<_> = done.iter().map(|skill| skill.name.as_str()).collect();
+        out += &output::list(verb, &names, &format!(" in {}", dir.display()));
+    }
+    output::text(&output::clean(&out));
+    output::errors(report.skills.iter().filter_map(|skill| skill.error.as_deref()));
+    output::warn(&report.warnings);
+}

@@ -1,0 +1,111 @@
+mod add;
+mod browse;
+mod output;
+mod picker;
+mod prompt;
+mod remove;
+mod scope;
+mod update;
+
+use std::{io::IsTerminal, process::ExitCode};
+
+use anyhow::Result;
+use clap::{Args, Parser, Subcommand};
+use scil_core::{
+    Engine,
+    source::github::GitHub,
+    store::{Cache, Paths},
+};
+
+/// Usage errors exit with this, because 2 means that only some skills were changed.
+const EXIT_USAGE: u8 = 64;
+const EXIT_PARTIAL: u8 = 2;
+
+/// Find, install and manage agent skills from any repository.
+#[derive(Parser)]
+#[command(name = "scil", version, arg_required_else_help = true)]
+struct Cli {
+    #[command(flatten)]
+    global: GlobalArgs,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args)]
+struct GlobalArgs {
+    /// Print JSON instead of text, and never ask questions
+    #[arg(long, global = true)]
+    json: bool,
+    /// Use only what is already cached
+    #[arg(long, global = true, env = "SCIL_OFFLINE", value_parser = clap::builder::BoolishValueParser::new())]
+    offline: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List the skills in a repository, grouped by plugin
+    Browse(browse::BrowseArgs),
+    /// Install skills from a repository
+    Add(add::AddArgs),
+    /// Bring installed skills up to date
+    Update(update::UpdateArgs),
+    /// Remove installed skills
+    #[command(visible_alias = "rm")]
+    Remove(remove::RemoveArgs),
+}
+
+/// What every command needs.
+struct App {
+    engine: Engine,
+    paths: Paths,
+    json: bool,
+}
+
+impl App {
+    fn new(args: &GlobalArgs) -> Result<Self> {
+        let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        let api = env("SCIL_GITHUB_API_URL").unwrap_or_else(|| "https://api.github.com".into());
+        let raw = env("SCIL_GITHUB_RAW_URL").unwrap_or_else(|| "https://raw.githubusercontent.com".into());
+        let git = env("SCIL_GITHUB_GIT_URL").unwrap_or_else(|| "https://github.com".into());
+        let github = GitHub::new(&api, &raw, &git, env("GITHUB_TOKEN").or_else(|| env("GH_TOKEN")))?;
+        let paths = Paths::from_env()?;
+        let engine = Engine::new(github, Cache::new(paths.cache.clone()), args.offline);
+        Ok(Self { engine, paths, json: args.json })
+    }
+
+    fn show_progress(&self) -> bool {
+        !self.json && std::io::stderr().is_terminal()
+    }
+
+    fn interactive(&self) -> bool {
+        !self.json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let _ = error.print();
+            return if error.use_stderr() { EXIT_USAGE.into() } else { ExitCode::SUCCESS };
+        }
+    };
+    let result = match App::new(&cli.global) {
+        Ok(app) => match &cli.command {
+            Command::Browse(args) => browse::run(&app, args).await,
+            Command::Add(args) => add::run(&app, args).await,
+            Command::Update(args) => update::run(&app, args).await,
+            Command::Remove(args) => remove::run(&app, args),
+        },
+        Err(error) => Err(error),
+    };
+    result.unwrap_or_else(|error| {
+        if cli.global.json {
+            output::json(&serde_json::json!({ "error": format!("{error:#}") }));
+        } else {
+            eprintln!("error: {}", output::clean(&format!("{error:#}")));
+        }
+        ExitCode::FAILURE
+    })
+}

@@ -1,0 +1,64 @@
+use std::path::PathBuf;
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("invalid source `{input}`: {reason}")]
+    InvalidSource { input: String, reason: &'static str },
+    #[error("{0} was not found. If it is private, set GITHUB_TOKEN")]
+    RepoNotFound(String),
+    #[error("{repo} has no branch, tag or commit `{reference}`")]
+    RefNotFound { repo: String, reference: String },
+    #[error("GitHub's rate limit is used up{}. Set GITHUB_TOKEN for a higher limit", reset_hint(.reset))]
+    RateLimited { reset: Option<i64> },
+    #[error("GitHub returned {status} for {url}")]
+    Status { status: u16, url: String },
+    #[error("could not reach GitHub: {0}")]
+    Network(#[from] reqwest::Error),
+    #[error("unexpected response from GitHub: {0}")]
+    BadResponse(String),
+    #[error("{0} is not in the cache, and scil is offline")]
+    Offline(String),
+    #[error("{path} did not match its git hash")]
+    HashMismatch { path: String },
+    #[error("cannot install `{name}`: {reason}")]
+    CannotInstall { name: String, reason: String },
+    #[error("{} was not created by scil, so it was left alone", .0.display())]
+    NotOurs(PathBuf),
+    #[error("{} has local changes, so it was left alone", .0.display())]
+    LocallyModified(PathBuf),
+    #[error("`{name}` is already installed from {existing}")]
+    InstalledFromElsewhere { name: String, existing: String },
+    #[error("`{0}` is not installed")]
+    NotInstalled(String),
+    #[error("{} is not a valid lock file: {reason}", .path.display())]
+    BadLock { path: PathBuf, reason: String },
+    #[error("unknown agent `{name}`. Supported: {supported}")]
+    UnknownAgent { name: String, supported: String },
+    #[error("could not find a home directory")]
+    NoHome,
+    #[error("{}: {source}", .path.display())]
+    Io { path: PathBuf, source: std::io::Error },
+}
+
+impl Error {
+    pub(crate) fn io(path: impl Into<PathBuf>) -> impl FnOnce(std::io::Error) -> Self {
+        let path = path.into();
+        move |source| Self::Io { path, source }
+    }
+
+    /// The remote could not answer right now, so cached data is still the best available.
+    pub(crate) fn is_transient(&self) -> bool {
+        matches!(self, Self::RateLimited { .. } | Self::Network(_))
+            || matches!(self, Self::Status { status, .. } if *status >= 500)
+    }
+}
+
+fn reset_hint(reset: &Option<i64>) -> String {
+    let now = jiff::Timestamp::now().as_second();
+    match reset {
+        Some(at) if *at > now => format!("; it resets in {} min", (at - now + 59) / 60),
+        _ => String::new(),
+    }
+}

@@ -1,0 +1,538 @@
+//! Runs the real binary against a fake GitHub.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use assert_cmd::Command;
+use serde_json::{Value, json};
+use sha1::{Digest, Sha1};
+use tempfile::TempDir;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{method, path, query_param},
+};
+
+const C1: &str = "1111111111111111111111111111111111111111";
+const GIT: &str = "/git/o/r.git/git-upload-pack";
+const C3: &str = "3333333333333333333333333333333333333333";
+const C2: &str = "2222222222222222222222222222222222222222";
+
+struct File(&'static str, &'static str, &'static str);
+
+fn sha(content: &str) -> String {
+    let digest = Sha1::digest(format!("blob {}\0{content}", content.len()));
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn tree(commit: &str, files: &[File]) -> Value {
+    let mut entries: Vec<_> = files
+        .iter()
+        .map(
+            |File(path, mode, content)| json!({"path": path, "mode": mode, "sha": sha(content), "size": content.len()}),
+        )
+        .collect();
+    let mut dirs: Vec<_> = files.iter().flat_map(|f| f.0.match_indices('/').map(|(i, _)| &f.0[..i])).collect();
+    dirs.sort();
+    dirs.dedup();
+    entries.extend(dirs.into_iter().map(|dir| json!({"path": dir, "mode": "040000", "sha": C1})));
+    json!({"sha": commit, "tree": entries})
+}
+
+struct World {
+    server: MockServer,
+    dir: TempDir,
+}
+
+impl World {
+    async fn new() -> Self {
+        let world = Self { server: MockServer::start().await, dir: tempfile::tempdir().unwrap() };
+        fs::create_dir_all(world.project().join(".git")).unwrap();
+        world
+    }
+
+    fn home(&self) -> PathBuf {
+        self.dir.path().canonicalize().unwrap().join("home")
+    }
+
+    fn project(&self) -> PathBuf {
+        self.home().join("project")
+    }
+
+    async fn get(&self, url: &str, response: ResponseTemplate) {
+        Mock::given(method("GET")).and(path(url)).respond_with(response).mount(&self.server).await;
+    }
+
+    /// Makes `commit` the tip of the default branch, in a repository without tags.
+    async fn publish(&self, commit: &str, files: &[File]) {
+        self.server.reset().await;
+        self.refs(&[("HEAD", commit), ("refs/heads/main", commit)]).await;
+        self.contents(commit, files).await;
+    }
+
+    /// Answers `git ls-remote`.
+    async fn refs(&self, refs: &[(&str, &str)]) {
+        let line = |(name, commit): &(&str, &str)| format!("{:04x}{commit} {name}\n", name.len() + 46);
+        let body = refs.iter().map(line).collect::<String>() + "0000";
+        let answer = ResponseTemplate::new(200).set_body_string(body);
+        Mock::given(method("POST")).and(path(GIT)).respond_with(answer).mount(&self.server).await;
+    }
+
+    async fn contents(&self, commit: &str, files: &[File]) {
+        let listing = ResponseTemplate::new(200).set_body_json(tree(commit, files));
+        self.get(&format!("/repos/o/r/git/trees/{commit}"), listing).await;
+        for File(file, _, content) in files {
+            self.get(&format!("/raw/o/r/{commit}/{file}"), ResponseTemplate::new(200).set_body_string(*content)).await;
+        }
+    }
+
+    fn scil(&self, args: &[&str]) -> Run {
+        self.scil_with(args, &[])
+    }
+
+    fn scil_with(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
+        let output = Command::new(env!("CARGO_BIN_EXE_scil"))
+            .args(args)
+            .current_dir(self.project())
+            .env_clear()
+            .env("HOME", self.home())
+            .env("XDG_CACHE_HOME", self.home().join(".cache"))
+            .env("XDG_STATE_HOME", self.home().join(".state"))
+            .env("SCIL_GITHUB_API_URL", self.server.uri())
+            .env("SCIL_GITHUB_GIT_URL", format!("{}/git", self.server.uri()))
+            .env("SCIL_GITHUB_RAW_URL", format!("{}/raw", self.server.uri()))
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        Run {
+            code: output.status.code().unwrap(),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+        }
+    }
+
+    fn lock(&self, root: &Path) -> Value {
+        serde_json::from_slice(&fs::read(root.join(".agents/skills.lock.json")).unwrap()).unwrap()
+    }
+}
+
+#[derive(Debug)]
+struct Run {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl Run {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.stdout).unwrap_or_else(|e| panic!("{e}: {self:?}"))
+    }
+}
+
+const A: &str = "---\nname: a\ndescription: Does a\n---\n";
+const B: &str = "---\nname: b\ndescription: Does b\n---\n";
+
+fn repo() -> Vec<File> {
+    vec![
+        File("skills/a/SKILL.md", "100644", A),
+        File("skills/a/run.sh", "100755", "#!/bin/sh\n"),
+        File("skills/a/shared.md", "120000", "../../docs/shared.md"),
+        File("skills/a/more", "120000", "../../docs"),
+        File("skills/a/outside", "120000", "../../../../etc/passwd"),
+        File("skills/b/SKILL.md", "100644", B),
+        File("docs/shared.md", "100644", "shared"),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn browse_uses_one_api_call_and_then_works_offline() {
+    let world = World::new().await;
+    world.publish(C1, &repo()).await;
+    let first = world.scil(&["browse", "o/r", "--json"]);
+    assert_eq!(first.code, 0, "{first:?}");
+    let report = first.json();
+    assert_eq!((report["total"].as_u64(), report["commit"].as_str()), (Some(2), Some(C1)));
+    assert_eq!(report["groups"][0]["skills"][0]["description"], "Does a");
+    let requests = world.server.received_requests().await.unwrap();
+    assert_eq!(requests.iter().filter(|r| r.url.path().starts_with("/repos/")).count(), 1);
+
+    world.server.reset().await;
+    assert_eq!(world.scil(&["browse", "o/r", "--json", "--offline"]).json(), report);
+    let missing = world.scil(&["browse", "o/other", "--offline"]);
+    assert_eq!(missing.code, 1);
+    assert!(missing.stderr.contains("offline"), "{missing:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn add_installs_into_a_project() {
+    let world = World::new().await;
+    world.publish(C1, &repo()).await;
+    let dry = world.scil(&["add", "o/r#a", "--dry-run"]);
+    assert!(dry.stdout.contains("would install a"), "{dry:?}");
+    assert!(!world.project().join(".agents").exists(), "a dry run changes nothing");
+
+    let run = world.scil(&["add", "o/r#a"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    assert!(run.stderr.contains("outside: skipped"), "{run:?}");
+    let skill = world.project().join(".agents/skills/a");
+    assert_eq!(fs::read_to_string(skill.join("SKILL.md")).unwrap(), A);
+    assert_eq!(fs::read_to_string(skill.join("shared.md")).unwrap(), "shared");
+    assert_eq!(fs::read_to_string(skill.join("more/shared.md")).unwrap(), "shared");
+    assert!(!skill.join("shared.md").is_symlink() && !skill.join("outside").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |file: &Path| fs::metadata(file).unwrap().permissions().mode();
+        assert_ne!(mode(&skill.join("run.sh")) & 0o100, 0);
+        assert_eq!(mode(&skill.join("SKILL.md")) & 0o111, 0);
+        assert_ne!(mode(&world.project().join(".agents/skills.lock.json")) & 0o044, 0, "readable by others");
+    }
+
+    let lock = world.lock(&world.project());
+    let entry = &lock["entries"][0];
+    assert_eq!(entry["source"], json!({"kind": "github", "id": "o/r", "path": "skills/a"}));
+    assert_eq!((&entry["ref"], &entry["commit"], &entry["policy"]), (&json!("HEAD"), &json!(C1), &json!("auto")));
+    assert_eq!(entry["targets"], json!(["opencode"]));
+
+    let again = world.scil(&["add", "o/r#a"]);
+    assert!(again.stdout.contains("already up to date"), "{again:?}");
+    assert_eq!(world.lock(&world.project()), lock);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn add_installs_globally_without_touching_the_project() {
+    let world = World::new().await;
+    world.publish(C1, &repo()).await;
+    let run = world.scil(&["add", "o/r#b", "--global", "--json"]);
+    assert_eq!(run.json()["scope"], "global", "{run:?}");
+    assert!(world.home().join(".agents/skills/b/SKILL.md").exists());
+    assert_eq!(world.lock(&world.home())["entries"][0]["name"], "b");
+    assert!(!world.project().join(".agents").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn add_updates_its_own_files_but_never_yours() {
+    let world = World::new().await;
+    world.publish(C1, &repo()).await;
+    world.scil(&["add", "o/r#a"]);
+    let skill = world.project().join(".agents/skills/a");
+
+    let newer = "---\nname: a\n---\nnew";
+    world.publish(C2, &[File("skills/a/SKILL.md", "100644", newer), File("skills/b/SKILL.md", "100644", B)]).await;
+    let run = world.scil(&["add", "o/r#a"]);
+    assert!(run.stdout.contains("updated a"), "{run:?}");
+    assert_eq!(fs::read_to_string(skill.join("SKILL.md")).unwrap(), newer);
+    assert!(!skill.join("run.sh").exists(), "files removed upstream go away");
+    assert_eq!(world.lock(&world.project())["entries"][0]["commit"], C2);
+
+    // One edited skill and one new one: the edit is kept, and the exit code says "partly".
+    fs::write(skill.join("SKILL.md"), "mine").unwrap();
+    world.publish(C1, &repo()).await;
+    let run = world.scil(&["add", "o/r#a", "--skill", "b"]);
+    assert_eq!(run.code, 2, "{run:?}");
+    assert!(run.stderr.contains("local changes"), "{run:?}");
+    assert_eq!(fs::read_to_string(skill.join("SKILL.md")).unwrap(), "mine");
+
+    let by_hand = world.home().join(".agents/skills/b");
+    fs::create_dir_all(&by_hand).unwrap();
+    let run = world.scil(&["add", "o/r#b", "-g"]);
+    assert_eq!(run.code, 1);
+    assert!(run.stderr.contains("not created by scil"), "{run:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn duplicates_are_never_chosen_silently() {
+    let world = World::new().await;
+    world
+        .publish(
+            C1,
+            &[
+                File(".claude/skills/a/SKILL.md", "100644", "---\nname: a\n---\ninternal"),
+                File("pack/skills/a/SKILL.md", "100644", A),
+                File(".claude-plugin/marketplace.json", "100644", r#"{"plugins":[{"name":"p","source":"./pack"}]}"#),
+            ],
+        )
+        .await;
+    let run = world.scil(&["add", "o/r#a"]);
+    assert_eq!(run.code, 1);
+    assert!(run.stderr.contains("o/r#pack/skills/a\n  o/r#.claude/skills/a"), "{run:?}");
+
+    let run = world.scil(&["add", "o/r#a", "--yes"]);
+    assert!(run.stderr.contains("using the suggested one, pack/skills/a"), "{run:?}");
+    assert_eq!(world.lock(&world.project())["entries"][0]["group"], "p");
+
+    let run = world.scil(&["add", "o/r#.claude/skills/a", "-g"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    let installed = fs::read_to_string(world.home().join(".agents/skills/a/SKILL.md")).unwrap();
+    assert!(installed.ends_with("internal"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hostile_paths_are_refused() {
+    let world = World::new().await;
+    world.publish(C1, &[File("skills/a/SKILL.md", "100644", A), File("skills/a/../../evil", "100644", "x")]).await;
+    // The raw URL would be normalized, so serve the file from the API as GitHub would.
+    let blob = ResponseTemplate::new(200).set_body_string("x");
+    world.get(&format!("/repos/o/r/git/blobs/{}", sha("x")), blob).await;
+    let run = world.scil(&["add", "o/r#a"]);
+    assert_eq!(run.code, 1);
+    assert!(run.stderr.contains("unsafe path"), "{run:?}");
+    assert!(!world.project().join(".agents").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn corrupted_downloads_are_refused() {
+    let world = World::new().await;
+    world.publish(C1, &repo()).await;
+    world.server.reset().await;
+    world.refs(&[("HEAD", C1)]).await;
+    world.get(&format!("/repos/o/r/git/trees/{C1}"), ResponseTemplate::new(200).set_body_json(tree(C1, &repo()))).await;
+    world.get(&format!("/raw/o/r/{C1}/skills/a/SKILL.md"), ResponseTemplate::new(200).set_body_string("bad")).await;
+    let blob = ResponseTemplate::new(200).set_body_string("also bad");
+    world.get(&format!("/repos/o/r/git/blobs/{}", sha(A)), blob.clone()).await;
+    world.get(&format!("/repos/o/r/git/blobs/{}", sha(B)), blob).await;
+    let run = world.scil(&["browse", "o/r"]);
+    assert_eq!(run.code, 1);
+    assert!(run.stderr.contains("did not match its git hash"), "{run:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rate_limits_and_outages_fall_back_to_the_cache() {
+    let world = World::new().await;
+    world.refs(&[("HEAD", C1)]).await;
+    let limited = ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "0");
+    world.get(&format!("/repos/o/r/git/trees/{C1}"), limited.clone()).await;
+    let run = world.scil(&["browse", "o/r"]);
+    assert_eq!(run.code, 1);
+    assert!(run.stderr.contains("GITHUB_TOKEN"), "{run:?}");
+
+    world.publish(C1, &repo()).await;
+    world.scil(&["browse", "o/r"]);
+    // A new commit whose files cannot be listed.
+    world.server.reset().await;
+    world.refs(&[("HEAD", C2)]).await;
+    world.get(&format!("/repos/o/r/git/trees/{C2}"), limited).await;
+    let run = world.scil(&["browse", "o/r"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    assert!(run.stderr.contains("may be out of date"), "{run:?}");
+
+    world.server.reset().await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(503)).mount(&world.server).await;
+    let run = world.scil(&["browse", "o/r"]);
+    assert!(run.code == 0 && run.stderr.contains("may be out of date"), "{run:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn very_large_repositories_are_listed_in_parts() {
+    let world = World::new().await;
+    world.refs(&[("HEAD", C1)]).await;
+    let page = |entries: Value| ResponseTemplate::new(200).set_body_json(json!({"tree": entries}));
+    let cut = ResponseTemplate::new(200).set_body_json(json!({"tree": [], "truncated": true}));
+    let whole = Mock::given(method("GET")).and(path(format!("/repos/o/r/git/trees/{C1}")));
+    whole.and(query_param("recursive", "1")).respond_with(cut).with_priority(1).mount(&world.server).await;
+    let dir = json!([{"path": "skills", "mode": "040000", "sha": C2}]);
+    world.get(&format!("/repos/o/r/git/trees/{C1}"), page(dir)).await;
+    let file = json!([{"path": "a/SKILL.md", "mode": "100644", "sha": sha(A), "size": A.len()}]);
+    world.get(&format!("/repos/o/r/git/trees/{C2}"), page(file)).await;
+    world.get(&format!("/raw/o/r/{C1}/skills/a/SKILL.md"), ResponseTemplate::new(200).set_body_string(A)).await;
+    let run = world.scil(&["browse", "o/r", "--json"]);
+    assert_eq!(run.json()["groups"][0]["skills"][0]["path"], "skills/a", "{run:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_newest_version_is_the_default() {
+    let world = World::new().await;
+    let refs = [("HEAD", C2), ("refs/tags/v1.9.0", C3), ("refs/tags/v1.10.0", C1), ("refs/tags/v2.0.0-rc.1", C3)];
+    world.refs(&refs).await;
+    world.contents(C1, &[File("skills/a/SKILL.md", "100644", A)]).await;
+    world.contents(C2, &repo()).await;
+
+    let run = world.scil(&["add", "o/r#a"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    let entry = &world.lock(&world.project())["entries"][0];
+    let fields = (&entry["ref"], &entry["commit"], &entry["policy"]);
+    assert_eq!(fields, (&json!("v1.10.0"), &json!(C1), &json!("auto")));
+
+    // `b` has not been released yet.
+    let run = world.scil(&["add", "o/r#b"]);
+    assert!(run.code == 1 && run.stderr.contains("use o/r@HEAD#b"), "{run:?}");
+    let run = world.scil(&["add", "o/r@HEAD#b"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    let entry = &world.lock(&world.project())["entries"][1];
+    let fields = (&entry["ref"], &entry["commit"], &entry["policy"]);
+    assert_eq!(fields, (&json!("HEAD"), &json!(C2), &json!("pin")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn versions_without_skills_fall_back_to_the_default_branch() {
+    let world = World::new().await;
+    world.refs(&[("HEAD", C2), ("refs/tags/v1.0.0", C1)]).await;
+    world.contents(C1, &[File("README.md", "100644", "")]).await;
+    world.contents(C2, &repo()).await;
+    let report = world.scil(&["browse", "o/r", "--json"]).json();
+    assert_eq!((&report["ref"], &report["total"]), (&json!("HEAD"), &json!(2)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_repositories_and_references_are_reported() {
+    let world = World::new().await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(401)).mount(&world.server).await;
+    let run = world.scil(&["browse", "o/r"]);
+    assert!(run.code == 1 && run.stderr.contains("o/r was not found"), "{run:?}");
+
+    world.publish(C1, &repo()).await;
+    assert_eq!(world.scil(&["browse", "o/r@main", "--json"]).json()["ref"], "main");
+    world.get("/repos/o/r/commits/nope", ResponseTemplate::new(422)).await;
+    let run = world.scil(&["browse", "o/r@nope"]);
+    assert!(run.stderr.contains("no branch, tag or commit `nope`"), "{run:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mistakes_get_clear_answers() {
+    let world = World::new().await;
+    assert_eq!(world.scil(&["nonsense"]).code, 64);
+    assert_eq!(world.scil(&["browse", "not-a-repo"]).code, 64);
+    world.publish(C1, &repo()).await;
+    let run = world.scil(&["add", "o/r"]);
+    assert!(run.code == 1 && run.stderr.contains("name a skill"), "{run:?}");
+    let run = world.scil(&["add", "o/r#zzz", "--json"]);
+    assert!(run.code == 1 && run.json()["error"].as_str().unwrap().contains("no skill `zzz`"), "{run:?}");
+    let run = world.scil(&["add", "o/r#a", "--agent", "nope"]);
+    assert!(run.code == 1 && run.stderr.contains("Supported: opencode"), "{run:?}");
+}
+
+const A2: &str = "---\nname: a\ndescription: Does more\n---\n";
+
+fn names(lock: &Value) -> Vec<&str> {
+    lock["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn update_changes_only_what_is_new() {
+    let world = World::new().await;
+    world.publish(C1, &repo()).await;
+    world.scil(&["add", "o/r#a", "--skill", "b"]);
+    let before = world.lock(&world.project());
+
+    let run = world.scil(&["update"]);
+    assert!(run.code == 0 && run.stdout.contains("2 skills are already up to date"), "{run:?}");
+
+    // `a` moved and changed, `b` did not.
+    let next = [File("skills/new/a/SKILL.md", "100644", A2), File("skills/b/SKILL.md", "100644", B)];
+    world.publish(C2, &next).await;
+    let dry = world.scil(&["update", "--dry-run"]);
+    assert!(dry.stdout.contains("would update a"), "{dry:?}");
+    assert_eq!(world.lock(&world.project()), before, "a dry run changes nothing");
+
+    let report = world.scil(&["update", "--json"]).json();
+    assert_eq!((&report["skills"][0]["status"], &report["skills"][0]["to"]["commit"]), (&json!("updated"), &json!(C2)));
+    assert_eq!(report["skills"][1]["status"], "upToDate");
+    let lock = world.lock(&world.project());
+    assert_eq!(lock["entries"][0]["source"]["path"], "skills/new/a");
+    assert_eq!(lock["entries"][0]["targets"], json!(["opencode"]));
+    assert_eq!(lock["entries"][1], before["entries"][1], "unchanged skills cause no diff");
+    let skill = world.project().join(".agents/skills/a");
+    assert_eq!(fs::read_to_string(skill.join("SKILL.md")).unwrap(), A2);
+    assert!(!skill.join("run.sh").exists(), "files that are gone upstream are removed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn update_leaves_your_choices_alone() {
+    let world = World::new().await;
+    world.publish(C1, &repo()).await;
+    world.scil(&["add", "o/r#a", "--skill", "b"]);
+    let skills = world.project().join(".agents/skills");
+    fs::write(skills.join("a/SKILL.md"), "mine").unwrap();
+    fs::remove_dir_all(skills.join("b")).unwrap();
+
+    world.publish(C2, &[File("skills/a/SKILL.md", "100644", A2), File("skills/b/SKILL.md", "100644", B)]).await;
+    let run = world.scil(&["update"]);
+    assert_eq!(run.code, 2, "{run:?}");
+    assert!(run.stderr.contains("local changes") && run.stderr.contains("skipped b"), "{run:?}");
+    assert_eq!(fs::read_to_string(skills.join("a/SKILL.md")).unwrap(), "mine");
+    assert!(!skills.join("b").exists());
+
+    // Gone from the repository.
+    world.publish(C3, &[File("skills/b/SKILL.md", "100644", B)]).await;
+    let run = world.scil(&["update", "a"]);
+    assert!(run.code == 1 && run.stderr.contains("no longer has `a`"), "{run:?}");
+    let run = world.scil(&["update", "zzz"]);
+    assert!(run.code == 1 && run.stderr.contains("`zzz` is not installed"), "{run:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn update_follows_versions_unless_pinned() {
+    let world = World::new().await;
+    let a = |text| [File("skills/a/SKILL.md", "100644", text), File("skills/b/SKILL.md", "100644", B)];
+    world.refs(&[("HEAD", C1), ("refs/tags/v1.0.0", C1)]).await;
+    world.contents(C1, &a(A)).await;
+    world.scil(&["add", "o/r#a"]);
+    world.scil(&["add", "o/r@v1.0.0#a", "--global"]);
+
+    world.server.reset().await;
+    world.refs(&[("HEAD", C2), ("refs/tags/v1.0.0", C1), ("refs/tags/v1.1.0", C2)]).await;
+    world.contents(C2, &a(A2)).await;
+    let run = world.scil(&["update"]);
+    assert!(run.code == 1 && run.stderr.contains("--scope"), "{run:?}");
+    let run = world.scil(&["update", "--scope", "project"]);
+    assert!(run.stdout.contains("v1.0.0 → v1.1.0"), "{run:?}");
+    let run = world.scil_with(&["update", "--global"], &[("SCIL_SCOPE", "project")]);
+    assert!(run.stdout.contains("already up to date"), "{run:?}");
+    assert_eq!(world.lock(&world.home())["entries"][0]["ref"], "v1.0.0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_deletes_skills_but_not_your_changes() {
+    let world = World::new().await;
+    world.publish(C1, &repo()).await;
+    world.scil(&["add", "o/r#a", "--skill", "b"]);
+    let skills = world.project().join(".agents/skills");
+    fs::create_dir(skills.join("mine")).unwrap();
+
+    assert!(world.scil(&["remove", "a", "--dry-run"]).stdout.contains("would remove a"));
+    let run = world.scil(&["remove", "a"]);
+    assert!(run.code == 0 && run.stdout.contains("removed a"), "{run:?}");
+    assert!(!skills.join("a").exists());
+    assert_eq!(names(&world.lock(&world.project())), ["b"]);
+
+    let run = world.scil(&["remove", "mine"]);
+    assert!(run.code == 1 && run.stderr.contains("not installed") && skills.join("mine").exists(), "{run:?}");
+
+    fs::write(skills.join("b/SKILL.md"), "changed").unwrap();
+    let run = world.scil(&["rm", "b"]);
+    assert!(run.code == 1 && run.stderr.contains("--force") && skills.join("b").exists(), "{run:?}");
+    assert_eq!(world.scil(&["rm", "b", "--force"]).code, 0);
+    assert_eq!(fs::read_dir(&skills).unwrap().count(), 1, "only `mine` is left");
+
+    assert_eq!(world.scil(&["remove"]).code, 1, "never guesses what to remove");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_clears_entries_whose_files_are_gone() {
+    let world = World::new().await;
+    world.publish(C1, &repo()).await;
+    world.scil(&["add", "o/r#a", "--skill", "b"]);
+    fs::remove_dir_all(world.project().join(".agents/skills/a")).unwrap();
+    let run = world.scil(&["remove", "O/R"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    assert!(run.stdout.contains("removed b") && run.stdout.contains("cleared from the lock file"), "{run:?}");
+    assert!(names(&world.lock(&world.project())).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hostile_lock_file_cannot_reach_outside() {
+    let world = World::new().await;
+    world.publish(C1, &repo()).await;
+    world.scil(&["add", "o/r#a"]);
+    let path = world.project().join(".agents/skills.lock.json");
+    let lock = fs::read_to_string(&path).unwrap().replace(r#""name": "a""#, r#""name": "../../src""#);
+    fs::write(&path, lock).unwrap();
+    fs::create_dir(world.project().join("src")).unwrap();
+    for command in ["remove", "update"] {
+        let run = world.scil(&[command, "o/r"]);
+        assert!(run.code == 1 && run.stderr.contains("not a usable name"), "{run:?}");
+    }
+    assert_eq!(world.scil(&["remove", "o/r", "--force"]).code, 1);
+    assert!(world.project().join("src").exists());
+}

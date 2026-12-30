@@ -1,0 +1,36 @@
+[package]
+name = "scil-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+blake3.workspace = true
+etcetera.workspace = true
+fd-lock.workspace = true
+futures.workspace = true
+gix-packetline.workspace = true
+jiff.workspace = true
+reqwest.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+url.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+flate2.workspace = true
+
+[[bench]]
+name = "discovery"
+harness = false
+
+[lints]
+workspace = true

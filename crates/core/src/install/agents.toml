@@ -1,0 +1,8 @@
+# Agents scil can install for. Paths are relative to the project, or to the home directory.
+# Agents that read .agents/skills themselves need no links.
+
+[[agent]]
+id = "opencode"
+name = "OpenCode"
+project = ".agents/skills"
+global = ".agents/skills"
