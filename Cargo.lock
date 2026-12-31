@@ -2403,7 +2403,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
 
 [[package]]
-name = "scil-cli"
+name = "scil"
 version = "0.5.0"
 dependencies = [
  "anyhow",

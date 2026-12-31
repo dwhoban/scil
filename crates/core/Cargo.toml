@@ -1,6 +1,9 @@
 [package]
 license.workspace = true
 name = "scil-core"
+description = "Discovery, installation and lock files for scil agent skills"
+repository.workspace = true
+readme.workspace = true
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

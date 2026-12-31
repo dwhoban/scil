@@ -1,5 +1,8 @@
 [package]
 name = "scil-tui"
+description = "Terminal interface for the scil agent skill manager"
+repository.workspace = true
+readme.workspace = true
 license.workspace = true
 version.workspace = true
 edition.workspace = true

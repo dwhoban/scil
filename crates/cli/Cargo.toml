@@ -1,6 +1,9 @@
 [package]
 license.workspace = true
-name = "scil-cli"
+name = "scil"
+description = "Find, install and manage agent skills from the terminal"
+repository.workspace = true
+readme.workspace = true
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

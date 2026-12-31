@@ -17,6 +17,12 @@ If Homebrew asks for approval, review [the tap](https://github.com/dwhoban/homeb
 and run `brew trust --formula dwhoban/tap/scil`. You can also download an archive
 and `SHA256SUMS` from [GitHub Releases](https://github.com/dwhoban/scil/releases).
 
+To build from crates.io with Rust installed:
+
+```sh
+cargo install scil --locked
+```
+
 ## Usage
 
 ```bash

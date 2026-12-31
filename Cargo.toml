@@ -6,11 +6,13 @@ resolver = "3"
 license = "Apache-2.0"
 version = "0.5.0"
 edition = "2024"
-publish = false
+repository = "https://github.com/dwhoban/scil"
+readme = "README.md"
+publish = ["crates-io"]
 
 [workspace.dependencies]
-scil-core = { path = "crates/core" }
-scil-tui = { path = "crates/tui" }
+scil-core = { path = "crates/core", version = "=0.5.0" }
+scil-tui = { path = "crates/tui", version = "=0.5.0" }
 
 anyhow = "1"
 base64 = "0.22"
