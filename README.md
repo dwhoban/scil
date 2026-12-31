@@ -4,6 +4,21 @@ Find and install agent skills from GitHub, GitLab, any other git repository, a c
 Claude Code plugin or a folder, for one project or for all of them.
 Say it like "skill".
 
+## Install
+
+On macOS or Linux (ARM64 or x86-64), install the prebuilt binary and shell completions:
+
+```sh
+brew install dwhoban/tap/scil
+scil --version
+```
+
+If Homebrew asks for approval, review [the tap](https://github.com/dwhoban/homebrew-tap)
+and run `brew trust --formula dwhoban/tap/scil`. You can also download an archive
+and `SHA256SUMS` from [GitHub Releases](https://github.com/dwhoban/scil/releases).
+
+## Usage
+
 ```bash
 scil                                            # open the full-screen app
 scil browse cloudposse/atmos                    # list skills, grouped by plugin
