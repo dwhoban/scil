@@ -13,8 +13,8 @@ use std::{io::IsTerminal, process::ExitCode};
 use anyhow::Result;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use scil_core::{
-    Engine,
-    source::github::GitHub,
+    Engine, config,
+    source::{Remotes, github::GitHub, gitlab::GitLab},
     store::{Cache, Paths},
 };
 
@@ -76,8 +76,20 @@ impl App {
         let raw = env("SCIL_GITHUB_RAW_URL").unwrap_or_else(|| "https://raw.githubusercontent.com".into());
         let git = env("SCIL_GITHUB_GIT_URL").unwrap_or_else(|| "https://github.com".into());
         let github = GitHub::new(&api, &raw, &git, env("GITHUB_TOKEN").or_else(|| env("GH_TOKEN")))?;
+        config::check()?;
+        let mut gitlab = Vec::new();
+        for server in &config::get().gitlab {
+            let token_env = server.token_env.as_deref().unwrap_or("GITLAB_TOKEN");
+            // The usual variable is for gitlab.com, and must not reach a server that merely forgot to name one.
+            let token = server.token_env.as_deref().or((server.host == "gitlab.com").then_some("GITLAB_TOKEN"));
+            let url = server.url.clone().unwrap_or_else(|| format!("https://{}", server.host));
+            gitlab.push(GitLab::new(&server.host, &url, token_env, token.and_then(env))?);
+        }
+        if !gitlab.iter().any(|server| server.host == "gitlab.com") {
+            gitlab.push(GitLab::new("gitlab.com", "https://gitlab.com", "GITLAB_TOKEN", env("GITLAB_TOKEN"))?);
+        }
         let paths = Paths::from_env()?;
-        let engine = Engine::new(github, Cache::new(paths.cache.clone()), args.offline);
+        let engine = Engine::new(Remotes { github, gitlab }, Cache::new(paths.cache.clone()), args.offline);
         Ok(Self { engine, paths, json: args.json })
     }
 

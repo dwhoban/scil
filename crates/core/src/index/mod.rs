@@ -151,7 +151,7 @@ pub fn build<B: AsRef<[u8]>>(repo: &Repo, tree: &Tree, files: &HashMap<String, B
         if header.malformed {
             warnings.push(format!("{file}: the header is not valid YAML; read it as plain text"));
         }
-        let folder = dir.rsplit('/').next().filter(|name| !name.is_empty()).unwrap_or(&repo.name);
+        let folder = dir.rsplit('/').next().filter(|name| !name.is_empty()).unwrap_or(repo.name());
         let Some(name) = header.name.as_deref().and_then(slug).or_else(|| slug(folder)) else {
             warnings.push(format!("{file}: skipped, because it has no usable name"));
             continue;
@@ -208,7 +208,7 @@ pub fn build<B: AsRef<[u8]>>(repo: &Repo, tree: &Tree, files: &HashMap<String, B
             (None, None) => (
                 usize::MAX,
                 Group {
-                    name: if container.is_empty() { repo.name.clone() } else { container.to_owned() },
+                    name: if container.is_empty() { repo.name().to_owned() } else { container.to_owned() },
                     kind: GroupKind::Directory,
                     path: container.to_owned(),
                     description: None,

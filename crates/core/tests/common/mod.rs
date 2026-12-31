@@ -34,7 +34,6 @@ pub fn load(name: &str) -> Fixture {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../fixtures/{name}.json.gz"));
     let recorded: Recorded =
         serde_json::from_reader(std::io::BufReader::new(GzDecoder::new(File::open(path).unwrap()))).unwrap();
-    let (owner, repo) = recorded.repo.split_once('/').unwrap();
     let entries = recorded.entries.into_iter().map(|e| TreeEntry {
         kind: EntryKind::from_mode(&e.mode).unwrap(),
         path: e.path,
@@ -42,7 +41,7 @@ pub fn load(name: &str) -> Fixture {
         size: 0,
     });
     Fixture {
-        repo: Repo { owner: owner.into(), name: repo.into() },
+        repo: Repo::github(&recorded.repo),
         tree: Tree { commit: recorded.commit, entries: entries.collect() },
         files: recorded.files,
     }

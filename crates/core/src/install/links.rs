@@ -42,7 +42,7 @@ fn find(location: &Location, name: &str, agent: &Agent) -> Result<Option<Link>> 
     }
     let to = real_skills.join(name);
     let path = dir.join(name);
-    let exists = fs::read_link(&path).is_ok_and(|target| normalize(&real_dir.join(target)) == to);
+    let exists = leads_to(&dir, &path, &to);
     Ok(Some(Link { path, to, exists }))
 }
 
@@ -70,11 +70,26 @@ fn create_one(link: &Link) -> Result<()> {
     fs::create_dir_all(dir).map_err(Error::io(dir))?;
     // Relative links keep working when a project moves or is cloned elsewhere.
     let to = pathdiff::diff_paths(&link.to, real_path(dir)).unwrap_or_else(|| link.to.clone());
+    symlink(&to, &link.path)
+}
+
+pub(super) fn symlink(to: &Path, path: &Path) -> Result<()> {
     #[cfg(unix)]
-    let result = std::os::unix::fs::symlink(to, &link.path);
+    let result = std::os::unix::fs::symlink(to, path);
     #[cfg(windows)]
-    let result = std::os::windows::fs::symlink_dir(to, &link.path);
-    result.map_err(Error::io(&link.path))
+    let result = std::os::windows::fs::symlink_dir(to, path);
+    result.map_err(Error::io(path))
+}
+
+/// What a link in `parent` to `folder` should say: relative inside the project, or else absolute.
+pub(super) fn shortest(location: &Location, parent: &Path, folder: &Path) -> PathBuf {
+    let relative = folder.starts_with(&location.root).then(|| pathdiff::diff_paths(folder, real_path(parent)));
+    relative.flatten().unwrap_or_else(|| folder.to_owned())
+}
+
+/// Whether `path`, in the directory `dir`, is a link to `folder`.
+pub(super) fn leads_to(dir: &Path, path: &Path, folder: &Path) -> bool {
+    fs::read_link(path).is_ok_and(|target| normalize(&real_path(dir).join(target)) == normalize(folder))
 }
 
 /// Deletes the links that lead to a skill, and nothing else. Agents without a place in this scope have none.

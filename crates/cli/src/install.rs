@@ -8,7 +8,7 @@ use scil_core::{
     install::{self, Action, Package, State},
     lock::LockEntry,
     scope::Scope,
-    source::SourceSpec,
+    source::Repo,
 };
 use serde::Serialize;
 
@@ -60,6 +60,9 @@ pub async fn run(app: &App, args: &InstallArgs) -> Result<ExitCode> {
         let mut sources: BTreeMap<(&str, &str), Vec<&LockEntry>> = BTreeMap::new();
         for entry in &entries {
             let state = install::state(&location, entry)?;
+            if entry.linked {
+                continue;
+            }
             if state == State::Missing || (state == State::Changed && args.force) {
                 sources.entry((&entry.source.id, &entry.commit)).or_default().push(entry);
             }
@@ -68,10 +71,9 @@ pub async fn run(app: &App, args: &InstallArgs) -> Result<ExitCode> {
         let on_download = output::on_download(&progress);
         let downloads = join_all(sources.values().map(async |entries| {
             let first = entries[0];
-            anyhow::ensure!(first.source.kind == "github", "`{}` sources need a newer scil", first.source.kind);
-            let source: SourceSpec = first.source.id.parse()?;
+            let repo = Repo::of(first, &location)?;
             let wanted: Vec<_> = entries.iter().map(|e| (e.name.as_str(), e.source.path.as_str())).collect();
-            Ok(app.engine.packages_at(&source.repo, &first.commit, &wanted, &on_download).await?)
+            app.engine.packages_at(&repo, &first.commit, &wanted, &on_download).await
         }));
         let downloads = downloads.await;
         progress.finish_and_clear();
@@ -79,7 +81,7 @@ pub async fn run(app: &App, args: &InstallArgs) -> Result<ExitCode> {
             let names = entries.iter().map(|entry| entry.name.as_str());
             match result {
                 Ok(found) => packages.extend(names.zip(found)),
-                Err(error) => failures.extend(names.map(|name| (name, format!("{error:#}")))),
+                Err(error) => failures.extend(names.map(|name| (name, error.to_string()))),
             }
         }
     }

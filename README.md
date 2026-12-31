@@ -1,6 +1,6 @@
 # scil
 
-Find and install agent skills from any GitHub repository, for one project or for all of them.
+Find and install agent skills from GitHub, GitLab or a folder, for one project or for all of them.
 Say it like "skill".
 
 ```bash
@@ -9,6 +9,8 @@ scil browse cloudposse/atmos                    # list skills, grouped by plugin
 scil add cloudposse/atmos                       # pick from a list
 scil add cloudposse/atmos#atmos-terraform       # install one
 scil add owner/repo@v1.2.0#skills/name --global # a tag, an exact path, for all projects
+scil add gitlab.com/group/sub/repo#name         # from GitLab
+scil add ./skills#name                          # link to a folder; edits show at once
 scil list                                       # what is installed, here and globally
 scil install                                    # restore everything in the lock file
 scil update                                     # bring installed skills up to date
@@ -16,15 +18,13 @@ scil remove                                     # pick skills to remove
 scil remove cloudposse/atmos                    # remove everything from one repository
 ```
 
-This is an early version: it installs from GitHub only.
-
 ## How it works
 
 - scil uses the newest version tag, or the default branch if there is no such tag or it has no
   skills. `owner/repo@HEAD` always means the default branch.
 - Skills go in `.agents/skills/`, in the project or your home directory.
 - `.agents/skills.lock.json` records each skill's source, commit and content hash. Commit it.
-- Repositories are never cloned. scil lists files with one GitHub API request, then downloads
+- Repositories are never cloned. scil lists files with a few API requests, then downloads
   only the files it needs and checks each against its git hash.
 - When two skills share a name, scil shows both and asks.
 - scil never overwrites skills it did not install, or ones you have edited.
@@ -33,6 +33,8 @@ This is an early version: it installs from GitHub only.
 - Most agents read `.agents/skills`. For Claude Code and others that do not, scil adds links:
   pass `--agent claude-code`, or answer the question `add` asks. The full list of agents is in
   [`agents.toml`](crates/core/src/install/agents.toml).
+- Skills from a folder are links to it, so edits show at once; `--copy` copies them instead. Folders
+  inside the project are recorded relative to it, so they work for everyone.
 - Symlinks inside a skill become copies. Links that leave the repository are skipped.
 
 ## Full-screen app
@@ -41,11 +43,27 @@ This is an early version: it installs from GitHub only.
 open a repository, `space` to select skills or whole groups, `i` to install, `u` to check for
 updates, `x` to remove, `/` to filter and `?` for every key. It asks before changing anything.
 
+## GitLab
+
+gitlab.com works without setup. For private projects, set `GITLAB_TOKEN` to a token with the
+`read_api` and `read_repository` scopes. Name other servers in `~/.config/scil/config.toml`:
+
+```toml
+[[gitlab]]
+host = "gitlab.example.com"
+token_env = "WORK_GITLAB_TOKEN"     # the variable that holds the token, never the token itself
+# url = "https://example.com/gitlab" # only if it is not at https://<host>
+```
+
+scil refuses servers that are not listed, and sends each token only to its own server.
+
 ## Settings
 
 | Variable | Purpose |
 |---|---|
 | `GITHUB_TOKEN`, `GH_TOKEN` | Private repositories, and more than 60 API requests an hour |
+| `GITLAB_TOKEN` | Private projects on gitlab.com, and a higher rate limit |
+| `SCIL_CONFIG` | Default: `$XDG_CONFIG_HOME/scil/config.toml`, or `~/.config/scil/config.toml` |
 | `SCIL_SCOPE` | `project` or `global` |
 | `SCIL_AGENT` | Agents to install for, separated by commas |
 | `SCIL_OFFLINE` | Use only the cache |

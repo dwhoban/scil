@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     Result,
-    source::{Repo, github::git_blob_sha, is_commit},
+    source::{Repo, http::git_blob_sha, is_commit},
 };
 
 #[derive(Debug, Clone)]
@@ -74,8 +74,9 @@ impl Cache {
     }
 
     fn repo_dir(&self, area: &str, repo: &Repo) -> PathBuf {
-        let (owner, name) = (repo.owner.to_lowercase(), repo.name.to_lowercase());
-        self.root.join(area).join("github.com").join(owner).join(name)
+        // Neither service tells upper and lower case apart. Not every file system allows colons.
+        let host = self.root.join(area).join(repo.host.to_lowercase().replace(':', "_"));
+        host.join(repo.path.to_lowercase())
     }
 }
 

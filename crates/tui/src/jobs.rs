@@ -86,7 +86,7 @@ async fn perform(engine: &Engine, paths: &Paths, job: Job, progress: UnboundedSe
         }
         Job::Install { snapshot, skills, location, agents } => {
             let skills: Vec<_> = skills.iter().collect();
-            let packages = engine.packages(&snapshot, &skills, &on_download).await;
+            let packages = engine.packages(&snapshot, &skills, false, &on_download).await;
             let mut changes = Changes::default();
             for (done, (skill, package)) in skills.iter().zip(packages).enumerate() {
                 show("Installing", done, Some(skills.len()));

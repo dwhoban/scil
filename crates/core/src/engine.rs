@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    path::Path,
     sync::Arc,
 };
 
@@ -13,11 +14,7 @@ use crate::{
     Error, Result,
     index::{self, Index, Skill},
     install::Package,
-    source::{
-        Repo,
-        github::{GitHub, RemoteRef},
-        is_commit,
-    },
+    source::{Remotes, Repo, http::RemoteRef, is_commit},
     store::{Cache, CachedRef, EntryKind, Tree, TreeEntry},
 };
 
@@ -70,7 +67,7 @@ impl Snapshot {
 
 #[derive(Debug, Clone)]
 pub struct Engine {
-    github: GitHub,
+    remotes: Remotes,
     cache: Cache,
     offline: bool,
     /// Shared by everything the engine downloads at once.
@@ -78,8 +75,8 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(github: GitHub, cache: Cache, offline: bool) -> Self {
-        Self { github, cache, offline, downloads: Arc::new(Semaphore::new(PARALLEL_DOWNLOADS)) }
+    pub fn new(remotes: Remotes, cache: Cache, offline: bool) -> Self {
+        Self { remotes, cache, offline, downloads: Arc::new(Semaphore::new(PARALLEL_DOWNLOADS)) }
     }
 
     /// Opens a repository. Without a `reference`, that is the newest version tag, or the default
@@ -97,6 +94,9 @@ impl Engine {
 
     /// Settles on a reference and lists its files. A warning says when that may be out of date.
     async fn find(&self, repo: &Repo, asked: Option<&str>) -> Result<(String, Tree, Option<String>)> {
+        if repo.is_local() {
+            return Ok((String::new(), self.remotes.tree(repo, "").await?, None));
+        }
         if let Some(commit) = asked.filter(|r| is_commit(r)) {
             return Ok((commit.to_owned(), self.tree_at(repo, &commit.to_lowercase()).await?, None));
         }
@@ -128,17 +128,17 @@ impl Engine {
     async fn find_named(&self, repo: &Repo, asked: &str) -> Result<(CachedRef, Tree)> {
         // Like git, prefer a tag over a branch with the same name.
         let names = [asked.to_owned(), format!("refs/tags/{asked}"), format!("refs/heads/{asked}")];
-        let refs = self.github.refs(repo, &names.each_ref().map(String::as_str)).await?;
+        let refs = self.remotes.refs(repo, &names.each_ref().map(String::as_str)).await?;
         let commit = match names.iter().find_map(|name| refs.iter().find(|r| r.name == *name)) {
             Some(found) => found.commit.clone(),
-            None => self.github.commit(repo, asked).await?,
+            None => self.remotes.commit(repo, asked).await?,
         };
         let tree = self.tree_at(repo, &commit).await?;
         Ok((CachedRef { reference: asked.to_owned(), commit }, tree))
     }
 
     async fn find_newest(&self, repo: &Repo) -> Result<(CachedRef, Tree)> {
-        let refs = self.github.refs(repo, &[HEAD, "refs/tags/"]).await?;
+        let refs = self.remotes.refs(repo, &[HEAD, "refs/tags/"]).await?;
         if let Some((tag, commit)) = newest_version(&refs) {
             let tree = self.tree_at(repo, commit).await?;
             // Skills are often added to a repository long after its last release.
@@ -153,13 +153,16 @@ impl Engine {
     }
 
     async fn tree_at(&self, repo: &Repo, commit: &str) -> Result<Tree> {
+        if repo.is_local() {
+            return self.remotes.tree(repo, "").await;
+        }
         if let Some(tree) = self.cache.tree(repo, commit) {
             return Ok(tree);
         }
         if self.offline {
             return Err(Error::Offline(format!("{repo}@{commit}")));
         }
-        let tree = self.github.tree(repo, commit).await?;
+        let tree = self.remotes.tree(repo, commit).await?;
         self.cache.put_tree(repo, &tree)?;
         Ok(tree)
     }
@@ -180,7 +183,9 @@ impl Engine {
                 Some(bytes) => {
                     found.insert(entry.sha.clone(), bytes.into());
                 }
-                None if self.offline => return Err(Error::Offline(format!("{repo}/{}", entry.path))),
+                None if self.offline && !repo.is_local() => {
+                    return Err(Error::Offline(format!("{repo}/{}", entry.path)));
+                }
                 None => missing.push(*entry),
             }
         }
@@ -189,12 +194,14 @@ impl Engine {
         }
         let downloads = missing.into_iter().map(async |entry| {
             let _permit = self.downloads.acquire().await.expect("the semaphore is never closed");
-            let bytes = self.github.blob(repo, commit, entry).await?;
+            let bytes = self.remotes.blob(repo, commit, entry).await?;
             on(Download::Done);
             Ok::<_, Error>((entry.sha.clone(), bytes))
         });
         for (sha, bytes) in try_join_all(downloads).await? {
-            self.cache.put_blob(&sha, &bytes)?;
+            if !repo.is_local() {
+                self.cache.put_blob(&sha, &bytes)?;
+            }
             found.insert(sha, bytes.into());
         }
         Ok(found)
@@ -208,13 +215,24 @@ impl Engine {
         Ok(String::from_utf8_lossy(&files[&entry.sha]).into_owned())
     }
 
-    /// Downloads several skills at once. The results are in the order of `skills`.
+    /// Gets several skills ready to install, in the order of `skills`. Ones from a folder become
+    /// links to it, unless `copy` is set.
     pub async fn packages(
         &self,
         snapshot: &Snapshot,
         skills: &[&Skill],
+        copy: bool,
         on: &dyn Fn(Download),
     ) -> Vec<Result<Package>> {
+        if snapshot.repo.is_local() && !copy {
+            let folder = |skill: &&Skill| Path::new(&snapshot.repo.path).join(&skill.path);
+            return skills.iter().map(|skill| Ok(Package::link(folder(skill)))).collect();
+        }
+        self.copies(snapshot, skills, on).await
+    }
+
+    /// Downloads several skills at once.
+    async fn copies(&self, snapshot: &Snapshot, skills: &[&Skill], on: &dyn Fn(Download)) -> Vec<Result<Package>> {
         join_all(skills.iter().map(|skill| self.package(&snapshot.repo, &snapshot.tree, &skill.name, &skill.path, on)))
             .await
     }
@@ -227,7 +245,7 @@ impl Engine {
         skills: &[(&str, &str)],
         on: &dyn Fn(Download),
     ) -> Result<Vec<Result<Package>>> {
-        if !is_commit(commit) {
+        if !repo.is_local() && !is_commit(commit) {
             return Err(Error::RefNotFound { repo: repo.to_string(), reference: commit.to_owned() });
         }
         let tree = self.tree_at(repo, commit).await?;
@@ -285,13 +303,18 @@ impl Engine {
                 }
             }
         }
+        let too_large = || refuse(format!("it is larger than {} MB", MAX_BYTES / 1024 / 1024));
         if files.iter().map(|(_, e)| e.size as usize).sum::<usize>() > MAX_BYTES {
-            return Err(refuse(format!("it is larger than {} MB", MAX_BYTES / 1024 / 1024)));
+            return Err(too_large());
         }
 
         let wanted: Vec<_> = files.iter().map(|(_, entry)| *entry).collect();
         let blobs = self.fetch(repo, commit, &wanted, on).await?;
-        let mut package = Package { files: Vec::new(), warnings };
+        // Not every service says how large files are.
+        if files.iter().map(|(_, e)| blobs[&e.sha].len()).sum::<usize>() > MAX_BYTES {
+            return Err(too_large());
+        }
+        let mut package = Package { warnings, ..Package::default() };
         for (path, entry) in files {
             let bytes = blobs[&entry.sha].clone();
             if bytes.starts_with(b"version https://git-lfs.github.com/spec/") {

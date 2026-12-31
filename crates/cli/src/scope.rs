@@ -5,6 +5,7 @@ use clap::{Args, ValueEnum};
 use scil_core::{
     lock::{LockEntry, LockFile},
     scope::{Location, Scope, locations},
+    source::SourceSpec,
 };
 
 use crate::{App, prompt};
@@ -62,7 +63,7 @@ impl ScopeArgs {
         let mut unknown = None;
         for place in places {
             let lock = LockFile::read(&place.lock_path())?;
-            match select(&lock, selectors) {
+            match select(&place, &lock, selectors) {
                 Ok(entries) if entries.is_empty() => {}
                 Ok(entries) => found.push((place, entries)),
                 Err(selector) => unknown = unknown.or(Some(selector)),
@@ -84,12 +85,14 @@ impl ScopeArgs {
     }
 }
 
-/// A selector is a skill's name, or `owner/repo` for everything from there. Fails with the first
+/// A selector is a skill's name, or a source for everything from there. Fails with the first
 /// one that matches nothing.
-fn select<'s>(lock: &LockFile, selectors: &'s [String]) -> Result<Vec<LockEntry>, &'s str> {
-    let matches = |entry: &LockEntry, selector: &str| {
-        entry.name == selector || (selector.contains('/') && entry.source.id.eq_ignore_ascii_case(selector))
+fn select<'s>(location: &Location, lock: &LockFile, selectors: &'s [String]) -> Result<Vec<LockEntry>, &'s str> {
+    let is_from = |entry: &LockEntry, selector: &str| {
+        let source = selector.parse::<SourceSpec>();
+        source.is_ok_and(|source| source.skill.is_none() && source.repo.is_source_of(entry, location))
     };
+    let matches = |entry: &LockEntry, selector: &str| entry.name == selector || is_from(entry, selector);
     if let Some(unknown) = selectors.iter().find(|s| !lock.skills().any(|entry| matches(entry, s))) {
         return Err(unknown);
     }

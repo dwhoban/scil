@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::source::Repo;
+use crate::source::{Kind, Repo};
 
 /// Directories that hold `plugin.json` and `marketplace.json`, relative to the plugin or repository root.
 const MANIFEST_DIRS: &[&str] =
@@ -140,8 +140,12 @@ fn local_root(repo: &Repo, root: &str, base: Option<&str>, source: &Value) -> Op
             let get = |key: &str| source.get(key).and_then(Value::as_str);
             let same_repo = |remote: &str| {
                 let id = remote.trim_end_matches('/').trim_end_matches(".git");
-                let id = id.strip_prefix("https://github.com/").unwrap_or(id);
-                id.eq_ignore_ascii_case(&repo.to_string())
+                let id = match id.strip_prefix("https://") {
+                    Some(url) => url.split_once('/').filter(|(host, _)| *host == repo.host).map(|(_, path)| path),
+                    // A bare owner/repo is always on GitHub.
+                    None => (repo.kind == Kind::GitHub).then_some(id),
+                };
+                id.is_some_and(|id| id.eq_ignore_ascii_case(&repo.path))
             };
             match (get("url").or(get("repo")), get("path")) {
                 (Some(remote), path) if same_repo(remote) => path.unwrap_or("."),
@@ -177,7 +181,7 @@ mod tests {
     use super::*;
 
     fn repo() -> Repo {
-        Repo { owner: "o".into(), name: "r".into() }
+        Repo::github("o/r")
     }
 
     #[test]

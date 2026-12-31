@@ -61,6 +61,9 @@ pub struct LockEntry {
     pub content_hash: String,
     pub targets: Vec<String>,
     pub installed_at: String,
+    /// The skill is a link to its folder, so it has no contents of its own to check.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub linked: bool,
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }

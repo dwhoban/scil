@@ -15,15 +15,18 @@ use walkdir::WalkDir;
 
 use crate::{
     Error, Result, Snapshot,
-    index::Skill,
+    index::{SKILL_FILE, Skill},
     lock::{EntryType, LockEntry, LockFile, LockSource, Policy},
     scope::Location,
+    source::Repo,
 };
 use agents::Agent;
 
 /// A skill's files, ready to be written.
 #[derive(Debug, Default)]
 pub struct Package {
+    /// Install a link to this folder instead of any files.
+    pub(crate) link: Option<PathBuf>,
     pub(crate) files: Vec<PackageFile>,
     pub warnings: Vec<String>,
 }
@@ -36,6 +39,10 @@ pub(crate) struct PackageFile {
 }
 
 impl Package {
+    pub(crate) fn link(folder: PathBuf) -> Self {
+        Self { link: Some(folder), ..Self::default() }
+    }
+
     /// Adds a file, refusing any path that could land outside the skill's directory.
     pub(crate) fn push(&mut self, skill: &str, path: String, executable: bool, bytes: Arc<[u8]>) -> Result<()> {
         let safe = !path.is_empty()
@@ -51,7 +58,30 @@ impl Package {
     }
 
     fn hash(&self) -> String {
+        if self.link.is_some() {
+            return String::new();
+        }
         content_hash(self.files.iter().map(|f| (f.path.clone(), f.bytes.to_vec())).collect())
+    }
+
+    /// Whether `target` holds exactly this already.
+    fn is_at(&self, location: &Location, target: &Path) -> Result<bool> {
+        let Ok(meta) = target.symlink_metadata() else { return Ok(false) };
+        match &self.link {
+            Some(folder) => Ok(links::leads_to(&location.skills_dir(), target, folder)),
+            None => Ok(meta.is_dir() && installed_hash(target)? == self.hash()),
+        }
+    }
+
+    /// Creates `dir` with the files in it, or as a link that will work from `parent`.
+    fn create(&self, location: &Location, dir: &Path, parent: &Path) -> Result<()> {
+        match &self.link {
+            Some(folder) => links::symlink(&links::shortest(location, parent, folder), dir),
+            None => {
+                fs::create_dir(dir).map_err(Error::io(dir))?;
+                self.write_to(dir)
+            }
+        }
     }
 
     fn write_to(&self, dir: &Path) -> Result<()> {
@@ -133,8 +163,12 @@ pub struct Installed {
 #[serde(rename_all = "lowercase")]
 pub enum State {
     Installed,
+    /// A link to its folder.
+    Linked,
     Changed,
     Missing,
+    /// A link to a folder that has no skill any more.
+    Broken,
 }
 
 pub fn state(location: &Location, entry: &LockEntry) -> Result<State> {
@@ -142,9 +176,32 @@ pub fn state(location: &Location, entry: &LockEntry) -> Result<State> {
     match fs::symlink_metadata(&target) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(State::Missing),
         Err(e) => Err(Error::io(&target)(e)),
+        Ok(_) if entry.linked => {
+            let folder = linked_folder(location, entry)?;
+            Ok(if !links::leads_to(&location.skills_dir(), &target, &folder) {
+                State::Changed
+            } else if folder.join(SKILL_FILE).is_file() {
+                State::Linked
+            } else {
+                State::Broken
+            })
+        }
         Ok(meta) if meta.is_dir() && installed_hash(&target)? == entry.content_hash => Ok(State::Installed),
         Ok(_) => Ok(State::Changed),
     }
+}
+
+/// The folder a linked skill leads to.
+fn linked_folder(location: &Location, entry: &LockEntry) -> Result<PathBuf> {
+    let folder = PathBuf::from(Repo::of(entry, location)?.path);
+    // An empty path would add a slash at the end.
+    Ok(if entry.source.path.is_empty() { folder } else { folder.join(&entry.source.path) })
+}
+
+/// What to say about a skill whose state is [`State::Broken`].
+pub fn broken_link(location: &Location, entry: &LockEntry) -> Error {
+    let link = location.skills_dir().join(&entry.name);
+    linked_folder(location, entry).map_or_else(|e| e, |folder| Error::BrokenLink { link, folder })
 }
 
 /// The agents an entry is for. Skips any that only a newer scil knows.
@@ -173,26 +230,18 @@ pub fn install(
     let mut lock = LockFile::read(&lock_path)?;
     let target = location.skills_dir().join(&skill.name);
     let hash = package.hash();
-    let id = snapshot.repo.to_string();
     let previous = lock.skill(&skill.name);
     if let Some(entry) = previous
-        && !(entry.source.kind == "github" && entry.source.id.eq_ignore_ascii_case(&id))
+        && !snapshot.repo.is_source_of(entry, location)
     {
         return Err(Error::InstalledFromElsewhere { name: skill.name.clone(), existing: entry.source.id.clone() });
     }
     let action = match (fs::symlink_metadata(&target), previous) {
         (Err(e), _) if e.kind() == io::ErrorKind::NotFound => Action::Install,
         (Err(e), _) => return Err(Error::io(&target)(e)),
-        (Ok(meta), Some(entry)) if meta.is_dir() => {
-            let on_disk = installed_hash(&target)?;
-            if on_disk == hash {
-                Action::Keep
-            } else if on_disk == entry.content_hash {
-                Action::Update
-            } else {
-                return Err(Error::LocallyModified(target));
-            }
-        }
+        (Ok(_), Some(_)) if package.is_at(location, &target)? => Action::Keep,
+        (Ok(_), Some(entry)) if state(location, entry)? != State::Changed => Action::Update,
+        (Ok(meta), Some(entry)) if meta.is_dir() || entry.linked => return Err(Error::LocallyModified(target)),
         (Ok(_), _) => return Err(Error::NotOurs(target)),
     };
     let links = links::plan(location, &skill.name, agents)?;
@@ -211,13 +260,18 @@ pub fn install(
         kind: EntryType::Skill,
         name: skill.name.clone(),
         group: snapshot.index.skills().find(|(_, s)| s.path == skill.path).map(|(group, _)| group.name.clone()),
-        source: LockSource { kind: "github".into(), id, path: skill.path.clone() },
+        source: LockSource {
+            kind: snapshot.repo.kind.as_str().into(),
+            id: snapshot.repo.id(location),
+            path: skill.path.clone(),
+        },
         reference: snapshot.reference.clone(),
         commit: snapshot.tree.commit.clone(),
         policy: if snapshot.pinned { Policy::Pin } else { Policy::Auto },
         content_hash: hash,
         targets,
         installed_at: installed_at.unwrap_or_else(now),
+        linked: package.link.is_some(),
         other: previous.map(|e| e.other.clone()).unwrap_or_default(),
     };
     lock.upsert(entry);
@@ -230,7 +284,7 @@ pub fn install(
     if action == Action::Keep {
         commit()?;
     } else {
-        replace_dir(&target, package, commit)?;
+        replace_dir(location, &target, package, commit)?;
     }
     Ok(Installed { action, path: target, links: made })
 }
@@ -275,7 +329,8 @@ pub fn restore(
     let entry = lock.skill(name).ok_or_else(|| Error::NotInstalled(name.to_owned()))?;
     let path = location.skills_dir().join(name);
     let action = match state(location, entry)? {
-        State::Installed => Action::Keep,
+        State::Installed | State::Linked => Action::Keep,
+        State::Broken => return Err(broken_link(location, entry)),
         State::Missing => Action::Install,
         State::Changed if force => Action::Update,
         State::Changed => return Err(Error::LocallyModified(path)),
@@ -293,8 +348,17 @@ pub fn restore(
     if action == Action::Keep {
         commit()?;
     } else {
-        let package = package.filter(|package| package.hash() == entry.content_hash);
-        replace_dir(&path, package.ok_or_else(|| Error::LockMismatch(name.to_owned()))?, commit)?;
+        let link;
+        let package = if entry.linked {
+            link = Package::link(linked_folder(location, entry)?);
+            if !link.link.as_ref().is_some_and(|folder| folder.join(SKILL_FILE).is_file()) {
+                return Err(broken_link(location, entry));
+            }
+            Some(&link)
+        } else {
+            package.filter(|package| package.link.is_none() && package.hash() == entry.content_hash)
+        };
+        replace_dir(location, &path, package.ok_or_else(|| Error::LockMismatch(name.to_owned()))?, commit)?;
     }
     Ok(Installed { action, path, links: made })
 }
@@ -355,13 +419,17 @@ fn remove_dir(target: &Path, commit: impl FnOnce() -> Result<()>) -> Result<()> 
 }
 
 /// Swaps in the new files, then runs `commit`. If either fails, the old files are put back.
-fn replace_dir(target: &Path, package: &Package, commit: impl FnOnce() -> Result<()>) -> Result<()> {
+fn replace_dir(
+    location: &Location,
+    target: &Path,
+    package: &Package,
+    commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let parent = target.parent().expect("skills live in a directory");
     fs::create_dir_all(parent).map_err(Error::io(parent))?;
     let staging = tempfile::Builder::new().prefix(".scil-").tempdir_in(parent).map_err(Error::io(parent))?;
     let (new, old) = (staging.path().join("new"), staging.path().join("old"));
-    fs::create_dir(&new).map_err(Error::io(&new))?;
-    package.write_to(&new)?;
+    package.create(location, &new, parent)?;
 
     let had_old = match fs::rename(target, &old) {
         Ok(()) => true,
@@ -426,7 +494,8 @@ mod tests {
     fn keeps_a_removed_skill_when_the_lock_file_fails() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("x");
-        replace_dir(&target, &package(&[("SKILL.md", "old")]), || Ok(())).unwrap();
+        let place = Location { scope: crate::scope::Scope::Project, root: dir.path().to_owned() };
+        replace_dir(&place, &target, &package(&[("SKILL.md", "old")]), || Ok(())).unwrap();
         assert!(remove_dir(&target, || Err(Error::NoHome)).is_err());
         assert_eq!(fs::read_to_string(target.join("SKILL.md")).unwrap(), "old");
         remove_dir(&target, || Ok(())).unwrap();
@@ -437,8 +506,9 @@ mod tests {
     fn puts_old_files_back_when_the_lock_file_fails() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("x");
-        replace_dir(&target, &package(&[("SKILL.md", "old")]), || Ok(())).unwrap();
-        let failed = replace_dir(&target, &package(&[("SKILL.md", "new")]), || Err(Error::NoHome));
+        let place = Location { scope: crate::scope::Scope::Project, root: dir.path().to_owned() };
+        replace_dir(&place, &target, &package(&[("SKILL.md", "old")]), || Ok(())).unwrap();
+        let failed = replace_dir(&place, &target, &package(&[("SKILL.md", "new")]), || Err(Error::NoHome));
         assert!(failed.is_err());
         assert_eq!(fs::read_to_string(target.join("SKILL.md")).unwrap(), "old");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "no staging directory is left");

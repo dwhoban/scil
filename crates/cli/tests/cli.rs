@@ -11,7 +11,7 @@ use sha1::{Digest, Sha1};
 use tempfile::TempDir;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{method, path, query_param},
+    matchers::{basic_auth, header, method, path, query_param},
 };
 
 const C1: &str = "1111111111111111111111111111111111111111";
@@ -646,4 +646,163 @@ async fn list_shows_both_scopes_and_what_changed() {
     assert!(run.stdout.ends_with("  o/r, default branch (1111111)\n    b\n"), "{run:?}");
     let report = world.scil(&["ls", "--global", "--json"]).json();
     assert_eq!((report.as_array().unwrap().len(), &report[0]["skills"][0]["state"]), (1, &json!("installed")));
+}
+
+/// Serves a GitLab project, with a full first page, and only to those with the token.
+async fn publish_gitlab(world: &World, project: &str, token: &str, commit: &str, files: &[File]) {
+    let auth = |mock: wiremock::MockBuilder| mock.and(header("authorization", format!("Bearer {token}").as_str()));
+    let line = |name: &str| format!("{:04x}{commit} {name}\n", name.len() + 46);
+    let refs = ResponseTemplate::new(200).set_body_string(line("HEAD") + &line("refs/heads/main") + "0000");
+    let git = Mock::given(method("POST")).and(path(format!("/{project}.git/git-upload-pack")));
+    git.and(basic_auth("oauth2", token)).respond_with(refs).mount(&world.server).await;
+
+    let api = format!("/api/v4/projects/{}/repository", project.replace('/', "%2F"));
+    // The real page size is 100, so fill up the first page.
+    let mut entries: Vec<_> =
+        (0..100).map(|i| json!({"id": sha(""), "path": format!("filler/{i}"), "mode": "100644"})).collect();
+    entries.push(json!({"id": C1, "path": "docs", "mode": "040000"}));
+    entries.extend(files.iter().map(|File(path, mode, text)| json!({"id": sha(text), "path": path, "mode": mode})));
+    for (i, page) in entries.chunks(100).enumerate() {
+        let mock = Mock::given(method("GET")).and(path(format!("{api}/tree")));
+        let mock = auth(mock).and(query_param("page", (i + 1).to_string())).and(query_param("ref", commit));
+        mock.respond_with(ResponseTemplate::new(200).set_body_json(page)).mount(&world.server).await;
+    }
+    // Pages past the end are empty.
+    let past = auth(Mock::given(method("GET")).and(path(format!("{api}/tree"))));
+    past.respond_with(ResponseTemplate::new(200).set_body_json(json!([]))).with_priority(9).mount(&world.server).await;
+    for File(_, _, text) in files {
+        let mock = auth(Mock::given(method("GET")).and(path(format!("{api}/blobs/{}/raw", sha(text)))));
+        mock.respond_with(ResponseTemplate::new(200).set_body_string(*text)).mount(&world.server).await;
+    }
+}
+
+fn configure(world: &World, text: &str) {
+    let dir = world.home().join(".config/scil");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("config.toml"), text).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gitlab_servers_work_like_github() {
+    let world = World::new().await;
+    let server = format!("[[gitlab]]\nhost = \"git.example.com\"\nurl = \"{}\"\n", world.server.uri());
+    configure(&world, &format!("{server}token_env = \"WORK\""));
+    let env = [("WORK", "secret"), ("GITLAB_TOKEN", "other"), ("GITHUB_TOKEN", "third")];
+    publish_gitlab(&world, "group/sub/r", "secret", C1, &repo()).await;
+
+    let source = "git.example.com/group/sub/r";
+    let run = world.scil_with(&["add", &format!("{source}#a"), "--skill", "b"], &env);
+    assert_eq!(run.code, 0, "{run:?}");
+    let skill = world.project().join(".agents/skills/a");
+    assert_eq!(fs::read_to_string(skill.join("more/shared.md")).unwrap(), "shared");
+    let lock = world.lock(&world.project());
+    assert_eq!(lock["entries"][0]["source"], json!({"kind": "gitlab", "id": source, "path": "skills/a"}));
+    assert_eq!(lock["entries"][0]["commit"], C1);
+
+    world.server.reset().await;
+    publish_gitlab(
+        &world,
+        "group/sub/r",
+        "secret",
+        C2,
+        &[File("skills/a/SKILL.md", "100644", A2), File("skills/b/SKILL.md", "100644", B)],
+    )
+    .await;
+    let run = world.scil_with(&["update"], &env);
+    assert!(run.code == 0 && run.stdout.contains("updated a"), "{run:?}");
+    let run = world.scil(&["remove", &format!("https://{source}.git")]);
+    assert!(run.stdout.contains("removed 2 skills"), "{run:?}");
+
+    // Without a variable of its own, a server gets no token at all.
+    configure(&world, &server);
+    world.server.reset().await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(401)).mount(&world.server).await;
+    let run = world.scil_with(&["browse", source], &env);
+    assert!(run.code == 1 && run.stderr.contains("was not found"), "{run:?}");
+    let requests = world.server.received_requests().await.unwrap();
+    assert!(!requests.is_empty() && requests.iter().all(|r| !r.headers.contains_key("authorization")));
+
+    // A cloned project cannot make scil talk to a server nobody named.
+    let run = world.scil_with(&["browse", "https://evil.example.com/a/b"], &env);
+    assert!(run.code == 64 && run.stderr.contains("config.toml"), "{run:?}");
+    configure(&world, "nope = 1");
+    let run = world.scil(&["list"]);
+    assert!(run.code == 1 && run.stderr.contains("config.toml is not valid"), "{run:?}");
+}
+
+fn write_skill(dir: &Path, text: &str) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("SKILL.md"), text).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn folders_are_linked_so_edits_show_at_once() {
+    let world = World::new().await;
+    let mine = world.project().join("skills/a");
+    write_skill(&mine, A);
+    write_skill(&world.project().join("skills/b"), B);
+    let run = world.scil(&["add", "./skills#a", "-a", "claude-code"]);
+    assert!(run.code == 0 && run.stdout.contains("installed a"), "{run:?}");
+    let link = world.project().join(".agents/skills/a");
+    assert_eq!(fs::read_link(&link).unwrap(), Path::new("../../skills/a"));
+    let entry = &world.lock(&world.project())["entries"][0];
+    assert_eq!(entry["source"], json!({"kind": "local", "id": "./skills", "path": "a"}));
+    assert_eq!(entry["linked"], true);
+
+    fs::write(mine.join("SKILL.md"), A2).unwrap();
+    assert_eq!(fs::read_to_string(world.project().join(".claude/skills/a/SKILL.md")).unwrap(), A2);
+    assert!(world.scil(&["list"]).stdout.contains("./skills, local folder\n    a  linked"));
+    let run = world.scil(&["update"]);
+    assert!(run.code == 0 && run.stdout.contains("already up to date"), "{run:?}");
+    assert!(world.scil(&["add", "./skills#a"]).stdout.contains("already up to date"));
+
+    // As after a fresh clone, where links may not have been committed.
+    fs::remove_file(&link).unwrap();
+    let run = world.scil(&["install"]);
+    assert!(run.code == 0 && link.is_symlink(), "{run:?}");
+
+    fs::rename(&mine, world.project().join("skills/moved")).unwrap();
+    assert!(world.scil(&["list"]).stdout.contains("linked to a folder that is gone"));
+    let run = world.scil(&["update"]);
+    assert!(run.code == 1 && run.stderr.contains("has no SKILL.md any more"), "{run:?}");
+    fs::rename(world.project().join("skills/moved"), &mine).unwrap();
+
+    let run = world.scil(&["remove", "./skills"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    assert!(!link.is_symlink() && !world.project().join(".claude/skills/a").is_symlink());
+    assert_eq!(fs::read_to_string(mine.join("SKILL.md")).unwrap(), A2, "the folder is never touched");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn folders_can_be_copied_instead() {
+    let world = World::new().await;
+    let mine = world.home().join("elsewhere/a");
+    write_skill(&mine, A);
+    let source = "~/elsewhere#a";
+    let run = world.scil(&["add", source, "--copy"]);
+    assert!(run.code == 0 && run.stderr.contains("outside this project"), "{run:?}");
+    let skill = world.project().join(".agents/skills/a");
+    assert!(!skill.is_symlink());
+    assert_eq!(world.lock(&world.project())["entries"][0]["source"]["id"], "~/elsewhere");
+
+    fs::write(mine.join("SKILL.md"), A2).unwrap();
+    assert_eq!(fs::read_to_string(skill.join("SKILL.md")).unwrap(), A);
+    let run = world.scil(&["update"]);
+    assert!(run.stdout.contains("updated a"), "{run:?}");
+    assert_eq!(fs::read_to_string(skill.join("SKILL.md")).unwrap(), A2);
+
+    // An edited copy is not traded for a link, but an untouched one is.
+    fs::write(skill.join("SKILL.md"), "mine").unwrap();
+    let run = world.scil(&["add", source]);
+    assert!(run.code == 1 && run.stderr.contains("local changes"), "{run:?}");
+    fs::write(skill.join("SKILL.md"), A2).unwrap();
+    assert_eq!(world.scil(&["add", source]).code, 0);
+    assert_eq!(fs::read_link(&skill).unwrap(), mine);
+
+    let run = world.scil(&["browse", "../elsewhere/a", "--json"]);
+    assert_eq!(run.json()["groups"][0]["skills"][0]["name"], "a", "{run:?}");
+    let run = world.scil(&["browse", "./nothing"]);
+    assert!(run.code == 1 && run.stderr.contains("is not a folder"), "{run:?}");
 }

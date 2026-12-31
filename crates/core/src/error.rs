@@ -5,18 +5,24 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid source `{input}`: {reason}")]
-    InvalidSource { input: String, reason: &'static str },
-    #[error("{0} was not found. If it is private, set GITHUB_TOKEN")]
-    RepoNotFound(String),
+    InvalidSource { input: String, reason: String },
+    #[error("{repo} was not found. If it is private, set {token_env}")]
+    RepoNotFound { repo: String, token_env: String },
+    #[error("{} is not a folder", .0.display())]
+    NoSuchFolder(PathBuf),
+    #[error("{} holds too many files to look through. Name a folder inside it", .0.display())]
+    FolderTooLarge(PathBuf),
+    #[error("{} is linked to {}, which has no SKILL.md any more", .link.display(), .folder.display())]
+    BrokenLink { link: PathBuf, folder: PathBuf },
     #[error("{repo} has no branch, tag or commit `{reference}`")]
     RefNotFound { repo: String, reference: String },
-    #[error("GitHub's rate limit is used up{}. Set GITHUB_TOKEN for a higher limit", reset_hint(.reset))]
-    RateLimited { reset: Option<i64> },
-    #[error("GitHub returned {status} for {url}")]
+    #[error("the rate limit of {service} is used up{}. Set {token_env} for a higher limit", reset_hint(.reset))]
+    RateLimited { service: String, token_env: String, reset: Option<i64> },
+    #[error("the server returned {status} for {url}")]
     Status { status: u16, url: String },
-    #[error("could not reach GitHub: {0}")]
+    #[error("the network request failed: {0}")]
     Network(#[from] reqwest::Error),
-    #[error("unexpected response from GitHub: {0}")]
+    #[error("unexpected response: {0}")]
     BadResponse(String),
     #[error("{0} is not in the cache, and scil is offline")]
     Offline(String),
@@ -34,6 +40,8 @@ pub enum Error {
     NotInstalled(String),
     #[error("{} is not a valid lock file: {reason}", .path.display())]
     BadLock { path: PathBuf, reason: String },
+    #[error("{} is not valid: {reason}", .path.display())]
+    BadConfig { path: PathBuf, reason: String },
     #[error("unknown agent `{name}`. Supported: {supported}")]
     UnknownAgent { name: String, supported: String },
     #[error("{0} only supports project skills")]

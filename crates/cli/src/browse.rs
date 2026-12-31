@@ -18,7 +18,7 @@ use crate::{App, output};
 
 #[derive(Args)]
 pub struct BrowseArgs {
-    /// owner/repo, owner/repo@ref or a GitHub URL
+    /// owner/repo, owner/repo@ref, gitlab.com/group/repo, a URL, or a folder such as ./skills
     source: SourceSpec,
     /// Also show test fixtures, internal skills and skills nested in others
     #[arg(long)]
@@ -81,8 +81,9 @@ fn render(snapshot: &Snapshot, hidden: &[HiddenSkill]) -> String {
     let index: &Index = &snapshot.index;
     let total = index.skills().count();
     let plural = if total == 1 { "" } else { "s" };
-    let commit = &snapshot.tree.commit[..7];
+    let commit = snapshot.tree.commit.get(..7).unwrap_or_default();
     let version = match snapshot.reference.as_str() {
+        "" => "local folder".to_owned(),
         "HEAD" => format!("{commit}, default branch"),
         reference if reference.starts_with(commit) => commit.to_owned(),
         reference => format!("{reference}, {commit}"),

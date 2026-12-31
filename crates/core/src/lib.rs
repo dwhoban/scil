@@ -1,5 +1,6 @@
 //! Everything scil does, with no terminal UI: finding, fetching, grouping and installing agent skills.
 
+pub mod config;
 pub mod engine;
 pub mod error;
 pub mod index;

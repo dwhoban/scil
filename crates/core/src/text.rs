@@ -11,6 +11,8 @@ pub fn version(reference: &str, commit: &str) -> String {
     let is_version =
         reference.trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit()) && reference.contains('.');
     match reference {
+        // Folders have no versions.
+        "" => "local folder".to_owned(),
         "HEAD" => format!("default branch ({short})"),
         _ if is_version => reference.to_owned(),
         _ if commit.starts_with(reference) => short.to_owned(),

@@ -18,7 +18,8 @@ use crate::{App, output, prompt, scope::ScopeArgs};
 
 #[derive(Args)]
 pub struct AddArgs {
-    /// owner/repo#skill, owner/repo@ref#skill or a GitHub URL. Name a copy by its path: owner/repo#skills/name
+    /// owner/repo#skill, owner/repo@ref#skill, gitlab.com/group/repo#skill, a URL, or a folder such as
+    /// ./skills#name. Name a copy by its path: owner/repo#skills/name
     source: SourceSpec,
     /// Another skill to install from the same repository (repeatable)
     #[arg(short = 'k', long = "skill", value_name = "NAME")]
@@ -31,6 +32,9 @@ pub struct AddArgs {
     /// Accept the defaults instead of asking
     #[arg(short, long)]
     yes: bool,
+    /// Copy skills from a folder, instead of linking to it so that edits show at once
+    #[arg(long)]
+    copy: bool,
     /// Show what would change without changing it
     #[arg(long)]
     dry_run: bool,
@@ -72,11 +76,18 @@ pub async fn run(app: &App, args: &AddArgs) -> Result<ExitCode> {
     let location = locate(app, args)?;
     let agents = if named.is_empty() { default_agents(app, args, &location)? } else { named };
 
+    if args.copy && !snapshot.repo.is_local() {
+        bail!("--copy is for folders; skills from repositories are always copied");
+    }
     let mut warnings = snapshot.warnings();
+    if snapshot.repo.is_local() && location.scope == Scope::Project && !snapshot.repo.id(&location).starts_with('.') {
+        let how = if args.copy { "update" } else { "use" };
+        warnings.push(format!("{} is outside this project, so nobody else can {how} these skills", snapshot.repo));
+    }
     let mut outcomes = Vec::new();
     let progress = output::bar(app, "Downloading", None);
     let on_download = output::on_download(&progress);
-    let packages = app.engine.packages(&snapshot, &skills, &on_download).await;
+    let packages = app.engine.packages(&snapshot, &skills, args.copy, &on_download).await;
     progress.finish_and_clear();
 
     let progress = output::bar(app, "Installing", Some(skills.len() as u64));

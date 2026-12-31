@@ -6,12 +6,12 @@ use futures::future::join_all;
 use serde::Serialize;
 
 use crate::{
-    Download, Engine, Error, Result, Snapshot,
+    Download, Engine, Result, Snapshot,
     index::Skill,
     install::{self, Action},
     lock::{LockEntry, Policy},
     scope::Location,
-    source::SourceSpec,
+    source::{Kind, Repo},
     text,
 };
 
@@ -102,14 +102,26 @@ pub async fn update(
 
     let mut sources: BTreeMap<(String, Option<String>), Vec<LockEntry>> = BTreeMap::new();
     for entry in present {
+        // A link always shows what is in its folder.
+        if entry.linked {
+            outcomes.push(match install::state(location, &entry) {
+                Ok(install::State::Broken) => Outcome::failed(&entry, install::broken_link(location, &entry)),
+                Err(error) => Outcome::failed(&entry, error),
+                Ok(_) => Outcome::new(&entry, Status::UpToDate),
+            });
+            continue;
+        }
         let pinned = (entry.policy == Policy::Pin).then(|| entry.reference.clone());
-        sources.entry((entry.source.id.to_lowercase(), pinned)).or_default().push(entry);
+        // GitHub and GitLab ignore case in names, but folders may not.
+        let local = entry.source.kind == Kind::Local.as_str();
+        let id = if local { entry.source.id.clone() } else { entry.source.id.to_lowercase() };
+        sources.entry((id, pinned)).or_default().push(entry);
     }
 
     let (checked, total) = (Cell::new(0), sources.len());
     on(Progress::Checking { done: 0, total });
     let snapshots = join_all(sources.values().map(async |entries| {
-        let snapshot = open(engine, &entries[0]).await;
+        let snapshot = open(engine, location, &entries[0]).await;
         checked.set(checked.get() + 1);
         on(Progress::Checking { done: checked.get(), total });
         snapshot
@@ -129,7 +141,7 @@ pub async fn update(
                         None => {
                             let version = text::version(&snapshot.reference, &snapshot.tree.commit);
                             let error = format!(
-                                "{} {version} no longer has `{}`; it was left alone",
+                                "{} ({version}) no longer has `{}`; it was left alone",
                                 snapshot.repo, entry.name
                             );
                             outcomes.push(Outcome::failed(entry, error));
@@ -144,7 +156,7 @@ pub async fn update(
     let on_download = |download| on(Progress::Downloading(download));
     let packages = join_all(ready.iter().map(async |(snapshot, found)| {
         let skills: Vec<_> = found.iter().map(|(_, skill)| *skill).collect();
-        engine.packages(snapshot, &skills, &on_download).await
+        engine.packages(snapshot, &skills, true, &on_download).await
     }));
     let packages = packages.await;
 
@@ -174,14 +186,10 @@ pub async fn update(
     Report { skills: outcomes, warnings }
 }
 
-async fn open(engine: &Engine, entry: &LockEntry) -> Result<Snapshot> {
-    if entry.source.kind != "github" {
-        let reason = format!("`{}` sources need a newer scil", entry.source.kind);
-        return Err(Error::CannotInstall { name: entry.name.clone(), reason });
-    }
-    let source: SourceSpec = entry.source.id.parse()?;
+async fn open(engine: &Engine, location: &Location, entry: &LockEntry) -> Result<Snapshot> {
+    let repo = Repo::of(entry, location)?;
     let reference = (entry.policy == Policy::Pin).then_some(entry.reference.as_str());
-    engine.open(&source.repo, reference, &|_| {}).await
+    engine.open(&repo, reference, &|_| {}).await
 }
 
 /// Finds an installed skill in a newer commit: at the same path, or by name if it moved.

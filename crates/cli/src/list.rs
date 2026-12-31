@@ -96,6 +96,8 @@ fn render(place: &Place) -> String {
         for skill in skills {
             let note = match skill.state {
                 State::Installed => "",
+                State::Linked => "linked",
+                State::Broken => "linked to a folder that is gone",
                 State::Changed => "changed",
                 State::Missing => "files missing",
             };

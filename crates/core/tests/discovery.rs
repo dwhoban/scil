@@ -72,7 +72,7 @@ fn build(files: &[(&str, &str)]) -> Index {
     });
     let tree = Tree { commit: String::new(), entries: entries.collect() };
     let files: HashMap<_, _> = files.iter().map(|(p, c)| ((*p).to_owned(), (*c).to_owned())).collect();
-    index::build(&Repo { owner: "o".into(), name: "Repo".into() }, &tree, &files)
+    index::build(&Repo::github("o/Repo"), &tree, &files)
 }
 
 #[test]

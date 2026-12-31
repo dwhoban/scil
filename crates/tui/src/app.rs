@@ -183,6 +183,8 @@ impl App {
         let notes = tree.ids().filter_map(|id| {
             let note = match states[&tree.skill(id).name] {
                 State::Installed => return None,
+                State::Linked => "linked".dim(),
+                State::Broken => "folder is gone".red(),
                 State::Changed => "changed".yellow(),
                 State::Missing => "files missing".red(),
             };
@@ -208,13 +210,12 @@ impl App {
     /// Notes which of the open repository's skills are installed already.
     fn mark_installed(&mut self) {
         let Some(Repository { snapshot, tree }) = &mut self.repository else { return };
-        let source = snapshot.repo.to_string();
         let mut notes = HashMap::new();
         for id in tree.ids() {
             let skill = tree.skill(id);
             let is_this = |e: &&LockEntry| e.name == skill.name && e.source.path == skill.path;
             let holds = |place: &&Place| {
-                place.entries.iter().filter(is_this).any(|e| e.source.id.eq_ignore_ascii_case(&source))
+                place.entries.iter().filter(is_this).any(|e| snapshot.repo.is_source_of(e, &place.location))
             };
             let scopes: Vec<_> = self.places.iter().filter(holds).map(|place| scope_name(&place.location)).collect();
             if !scopes.is_empty() {
