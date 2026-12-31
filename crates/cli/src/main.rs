@@ -1,11 +1,21 @@
 mod add;
+mod adopt;
 mod browse;
+mod cache;
+mod diff;
+mod doctor;
+mod info;
 mod install;
+mod link;
 mod list;
+mod outdated;
 mod output;
+mod pin;
 mod prompt;
 mod remove;
+mod rollback;
 mod scope;
+mod tag;
 mod update;
 
 use std::{io::IsTerminal, process::ExitCode};
@@ -21,6 +31,8 @@ use scil_core::{
 /// Usage errors exit with this, because 2 means that only some skills were changed.
 const EXIT_USAGE: u8 = 64;
 const EXIT_PARTIAL: u8 = 2;
+/// `outdated` or `doctor` worked, and found something.
+const EXIT_FOUND: u8 = 3;
 
 /// Find, install and manage agent skills from any repository.
 ///
@@ -60,6 +72,32 @@ enum Command {
     /// Remove installed skills
     #[command(visible_alias = "rm")]
     Remove(remove::RemoveArgs),
+    /// Show which skills have a newer version. Exits with 3 if any do
+    Outdated(outdated::OutdatedArgs),
+    /// Show what an update would change in a skill, or what the last one changed
+    Diff(diff::DiffArgs),
+    /// Go back to the version before the last update. Again returns to the newer one
+    Rollback(rollback::RollbackArgs),
+    /// Keep skills at the version they have now
+    Pin(pin::PinArgs),
+    /// Let pinned skills follow new versions again
+    Unpin(pin::UnpinArgs),
+    /// Show everything about one installed skill
+    Info(info::InfoArgs),
+    /// Link installed skills for more agents
+    Link(link::LinkArgs),
+    /// Take installed skills away from some agents, but not the others
+    Unlink(link::LinkArgs),
+    /// Label installed skills, to use as tag:NAME wherever a skill is expected
+    Tag(tag::TagArgs),
+    /// Take charge of skills that something else installed
+    Adopt(adopt::AdoptArgs),
+    /// Look for missing files, broken links and other trouble. Exits with 3 if there is any
+    Doctor(doctor::DoctorArgs),
+    /// Show how much is cached, or delete it
+    Cache(cache::CacheArgs),
+    /// Print a script that completes commands in your shell
+    Completions { shell: clap_complete::Shell },
 }
 
 /// What every command needs.
@@ -111,6 +149,12 @@ async fn main() -> ExitCode {
             return if error.use_stderr() { EXIT_USAGE.into() } else { ExitCode::SUCCESS };
         }
     };
+    if let Some(Command::Completions { shell }) = &cli.command {
+        let mut script = Vec::new();
+        clap_complete::generate(*shell, &mut Cli::command(), "scil", &mut script);
+        output::text(&String::from_utf8_lossy(&script));
+        return ExitCode::SUCCESS;
+    }
     let result = match App::new(&cli.global) {
         Ok(app) => match &cli.command {
             None if app.interactive() && std::io::stdout().is_terminal() => {
@@ -126,6 +170,19 @@ async fn main() -> ExitCode {
             Some(Command::List(args)) => list::run(&app, args),
             Some(Command::Update(args)) => update::run(&app, args).await,
             Some(Command::Remove(args)) => remove::run(&app, args),
+            Some(Command::Outdated(args)) => outdated::run(&app, args).await,
+            Some(Command::Diff(args)) => diff::run(&app, args).await,
+            Some(Command::Rollback(args)) => rollback::run(&app, args).await,
+            Some(Command::Pin(args)) => pin::pin(&app, args),
+            Some(Command::Unpin(args)) => pin::unpin(&app, args).await,
+            Some(Command::Info(args)) => info::run(&app, args),
+            Some(Command::Link(args)) => link::run(&app, args, true),
+            Some(Command::Unlink(args)) => link::run(&app, args, false),
+            Some(Command::Tag(args)) => tag::run(&app, args),
+            Some(Command::Adopt(args)) => adopt::run(&app, args).await,
+            Some(Command::Doctor(args)) => doctor::run(&app, args),
+            Some(Command::Cache(args)) => cache::run(&app, args),
+            Some(Command::Completions { .. }) => unreachable!("handled above"),
         },
         Err(error) => Err(error),
     };

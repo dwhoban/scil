@@ -10,6 +10,7 @@ name = "scil"
 path = "src/main.rs"
 
 [dependencies]
+clap_complete.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 futures.workspace = true

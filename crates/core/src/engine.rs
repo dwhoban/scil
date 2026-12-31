@@ -326,6 +326,30 @@ impl Engine {
     }
 }
 
+impl Engine {
+    /// The newest version of a repository, if it has any.
+    pub async fn newest(&self, repo: &Repo) -> Result<Option<(String, String)>> {
+        if self.offline {
+            return Ok(None);
+        }
+        let refs = self.remotes.refs(repo, &["refs/tags/"]).await?;
+        Ok(newest_version(&refs).map(|(tag, commit)| (tag.to_owned(), commit.to_owned())))
+    }
+
+    /// Fails unless `reference` is a branch, tag or commit of `repo`.
+    pub async fn check_reference(&self, repo: &Repo, reference: &str) -> Result<()> {
+        if repo.is_local() || self.offline {
+            return Err(Error::RefNotFound { repo: repo.to_string(), reference: reference.to_owned() });
+        }
+        self.find_named(repo, reference).await.map(|_| ())
+    }
+
+    /// Where downloads are kept.
+    pub fn cache(&self) -> &Cache {
+        &self.cache
+    }
+}
+
 /// The tag with the highest version, such as `v1.2.3` or `1.2.3`. Pre-releases do not count.
 fn newest_version(refs: &[RemoteRef]) -> Option<(&str, &str)> {
     let versions = refs.iter().filter_map(|r| {

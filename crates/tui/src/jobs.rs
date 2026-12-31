@@ -10,6 +10,7 @@ use scil_core::{
     scope::locations,
     store::Paths,
     update::{self, Progress as Updating},
+    versions,
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
@@ -94,7 +95,10 @@ async fn perform(engine: &Engine, paths: &Paths, job: Job, progress: UnboundedSe
                 tokio::task::yield_now().await;
                 let result = package.and_then(|mut package| {
                     changes.warnings.append(&mut package.warnings);
-                    install::install(&location, &snapshot, skill, &package, &agents, &paths.state, false)
+                    {
+                        let options = install::Options { agents: &agents, ..install::Options::new(&paths.state) };
+                        install::install(&location, &snapshot, skill, &package, &options)
+                    }
                 });
                 record(&mut changes, result.map(|_| ()));
             }
@@ -110,6 +114,31 @@ async fn perform(engine: &Engine, paths: &Paths, job: Job, progress: UnboundedSe
             }
             Message::Removed(changes)
         }
+        Job::Pin { location, entries, pin } => {
+            let mut changes = Changes::default();
+            for entry in &entries {
+                let result = if pin {
+                    versions::pin(&location, entry, &paths.state).map(|_| ())
+                } else {
+                    versions::unpin(engine, &location, entry, None, &paths.state).await
+                };
+                record(&mut changes, result);
+            }
+            if pin { Message::Pinned(changes) } else { Message::Unpinned(changes) }
+        }
+        Job::RollBack { location, entries } => {
+            let mut changes = Changes::default();
+            let options = install::Options::new(&paths.state);
+            for (done, entry) in entries.iter().enumerate() {
+                show("Rolling back", done, Some(entries.len()));
+                record(&mut changes, versions::roll_back(engine, &location, entry, &options).await.map(|_| ()));
+            }
+            Message::RolledBack(changes)
+        }
+        Job::Compare { location, entry } => {
+            let result = versions::compare(engine, &location, &entry, false).await;
+            Message::Compared { name: entry.name, result }
+        }
         Job::Update { location, entries, dry_run } => {
             let on = |event| match event {
                 Updating::Checking { done, total } => show("Checking for updates", done, Some(total)),
@@ -118,7 +147,7 @@ async fn perform(engine: &Engine, paths: &Paths, job: Job, progress: UnboundedSe
                     show(if dry_run { "Comparing" } else { "Updating" }, done, Some(total));
                 }
             };
-            let report = update::update(engine, &location, entries.clone(), &paths.state, dry_run, &on).await;
+            let report = update::update(engine, &location, entries.clone(), &paths.state, dry_run, false, &on).await;
             if dry_run { Message::Checked { location, entries, report } } else { Message::Updated(report) }
         }
     }

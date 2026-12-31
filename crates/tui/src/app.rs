@@ -38,6 +38,9 @@ pub enum Job {
     Install { snapshot: Rc<Snapshot>, skills: Vec<Skill>, location: Location, agents: Vec<&'static Agent> },
     Update { location: Location, entries: Vec<LockEntry>, dry_run: bool },
     Remove { location: Location, names: Vec<String>, force: bool },
+    Pin { location: Location, entries: Vec<LockEntry>, pin: bool },
+    RollBack { location: Location, entries: Vec<LockEntry> },
+    Compare { location: Location, entry: Box<LockEntry> },
 }
 
 /// How a change to several skills went.
@@ -55,6 +58,10 @@ pub enum Message {
     Progress(Progress),
     Installed(Changes),
     Removed(Changes),
+    Pinned(Changes),
+    Unpinned(Changes),
+    RolledBack(Changes),
+    Compared { name: String, result: Result<(String, String)> },
     Checked { location: Location, entries: Vec<LockEntry>, report: update::Report },
     Updated(update::Report),
 }
@@ -304,6 +311,9 @@ impl App {
             KeyCode::Char('i') | KeyCode::Enter if self.tab == Tab::Repository => self.ask_to_install(),
             KeyCode::Char('i') => self.hint("Press o to open a repository, then i to install from it."),
             KeyCode::Char('u') => self.check_for_updates(),
+            KeyCode::Char('p') => self.toggle_pins(),
+            KeyCode::Char('b') => self.roll_back(),
+            KeyCode::Char('d') => self.compare(),
             KeyCode::Char('x') | KeyCode::Delete => self.ask_to_remove(),
             KeyCode::Esc => {
                 if let Some(tree) = self.tree_mut() {
@@ -514,6 +524,67 @@ impl App {
         self.start("Checking for updates", job);
     }
 
+    /// The entries of the chosen installed skills. Explains itself if there are none.
+    fn chosen_entries(&mut self) -> Option<(Location, Vec<LockEntry>)> {
+        let Tab::Place(place) = self.tab else {
+            self.hint("That is for installed skills. Press tab to switch.");
+            return None;
+        };
+        if self.is_busy() {
+            return None;
+        }
+        let names: Vec<_> = self.chosen().into_iter().map(|skill| skill.name).collect();
+        let Place { location, entries, .. } = &self.places[place];
+        let entries: Vec<_> = entries.iter().filter(|entry| names.contains(&entry.name)).cloned().collect();
+        (!entries.is_empty()).then(|| (location.clone(), entries))
+    }
+
+    /// Unpins the chosen skills if all of them are pinned, or else pins them.
+    fn toggle_pins(&mut self) {
+        if let Some((location, entries)) = self.chosen_entries() {
+            let pin = entries.iter().any(|entry| entry.policy == Policy::Auto);
+            self.start(if pin { "Pinning" } else { "Unpinning" }, Job::Pin { location, entries, pin });
+        }
+    }
+
+    fn roll_back(&mut self) {
+        if let Some((location, entries)) = self.chosen_entries() {
+            self.start("Rolling back", Job::RollBack { location, entries });
+        }
+    }
+
+    fn compare(&mut self) {
+        let Some((location, mut entries)) = self.chosen_entries() else { return };
+        if entries.len() > 1 {
+            return self.hint("Select one skill to compare.");
+        }
+        self.start("Comparing", Job::Compare { location, entry: Box::new(entries.remove(0)) });
+    }
+
+    /// Shows changes in place of the preview, until the cursor moves.
+    fn show_changes(&mut self, name: &str, result: Result<(String, String)>) {
+        let (changes, version) = match result {
+            Ok(found) => found,
+            Err(error) => return self.status = Status::Bad(error.to_string()),
+        };
+        if changes.is_empty() {
+            return self.status = Status::Good(format!("{name} is the same in {version}"));
+        }
+        let mut text = Text::from(clean(&format!("{name}: changes in {version}")).bold());
+        text.push_line("");
+        for line in changes.lines() {
+            let shown = clean(&line.replace('\t', "    "));
+            text.push_line(match line.as_bytes().first() {
+                Some(b'+') => shown.green(),
+                Some(b'-') => shown.red(),
+                Some(b'@') => shown.cyan(),
+                _ => shown.into(),
+            });
+        }
+        self.preview.text = text;
+        self.preview.scroll = 0;
+    }
+
     fn ask_to_remove(&mut self) {
         let Tab::Place(place) = self.tab else {
             return self.hint("To remove skills, press tab to switch to the installed ones.");
@@ -547,6 +618,10 @@ impl App {
             Message::Opened(Err(error)) => self.status = Status::Bad(error.to_string()),
             Message::Installed(changes) => self.finish("installed", changes),
             Message::Removed(changes) => self.finish("removed", changes),
+            Message::Pinned(changes) => self.finish("pinned", changes),
+            Message::Unpinned(changes) => self.finish("unpinned", changes),
+            Message::RolledBack(changes) => self.finish("rolled back", changes),
+            Message::Compared { name, result } => self.show_changes(&name, result),
             Message::Checked { location, entries, report } => self.offer_updates(location, entries, report),
             Message::Updated(report) => {
                 let done = report.skills.iter().filter(|skill| skill.status == update::Status::Updated).count();
@@ -677,6 +752,9 @@ impl App {
                     let version = version(&entry.reference, &entry.commit);
                     text.push_line(clean(&format!("{} {version}{pinned}", entry.source.id)).dim());
                     text.push_line(clean(&format!("for {}", entry.targets.join(", "))).dim());
+                    if !entry.tags.is_empty() {
+                        text.push_line(clean(&format!("tags: {}", entry.tags.join(", "))).dim());
+                    }
                 }
             }
             Tab::Repository => text.push_line(clean(&skill.path).dim()),
@@ -890,6 +968,29 @@ mod tests {
         assert!(text.contains("Update 1 skill") && text.contains("two  v1.0.0 → v1.1.0"), "{text}");
         press(&mut app, "⏎");
         assert!(matches!(&app.take_jobs()[..], [Job::Update { entries, dry_run: false, .. }] if entries.len() == 1));
+    }
+
+    #[test]
+    fn pins_compares_and_rolls_back() {
+        let home = tempfile::tempdir().unwrap();
+        install(&home.path().join("project"), &["one", "two"]);
+        let mut app = app(home.path());
+        press(&mut app, "p");
+        assert!(app.take_jobs().is_empty(), "a whole group is never assumed");
+        press(&mut app, "↓p");
+        assert!(matches!(&app.take_jobs()[..], [Job::Pin { entries, pin: true, .. }] if entries[0].name == "one"));
+        app.receive(Message::Pinned(Changes { done: 1, ..Changes::default() }));
+        press(&mut app, "b");
+        assert!(matches!(&app.take_jobs()[..], [Job::RollBack { entries, .. }] if entries.len() == 1));
+        app.receive(Message::RolledBack(Changes { errors: vec!["no earlier version".into()], ..Changes::default() }));
+        press(&mut app, "⎋d");
+        assert!(matches!(&app.take_jobs()[..], [Job::Compare { entry, .. }] if entry.name == "one"));
+        let result = Ok(("+new line\n".to_owned(), "v1.1.0".to_owned()));
+        app.receive(Message::Compared { name: "one".into(), result });
+        let text = screen(&mut app);
+        assert!(text.contains("one: changes in v1.1.0") && text.contains("+new line"), "{text}");
+        press(&mut app, "↓");
+        assert!(!screen(&mut app).contains("+new line"));
     }
 
     #[test]

@@ -4,9 +4,9 @@ use anyhow::{Result, bail};
 use clap::Args;
 use scil_core::{
     Snapshot,
-    index::Skill,
+    index::{self, Skill},
     install::{
-        self, Action,
+        self, Action, Options,
         agents::{self, Agent},
     },
     scope::{Location, Scope, default_scope, locations},
@@ -24,6 +24,15 @@ pub struct AddArgs {
     /// Another skill to install from the same repository (repeatable)
     #[arg(short = 'k', long = "skill", value_name = "NAME")]
     skills: Vec<String>,
+    /// Install every skill, taking the suggested copy where there are several
+    #[arg(long, conflicts_with = "skills")]
+    all: bool,
+    /// Install the skill under another name
+    #[arg(long = "as", value_name = "NAME")]
+    rename: Option<String>,
+    /// Label the skills, to use later as tag:NAME (repeatable)
+    #[arg(short, long = "tag", value_name = "NAME", value_delimiter = ',')]
+    tags: Vec<String>,
     #[command(flatten)]
     scope: ScopeArgs,
     /// Agent to install for, such as claude-code (repeatable). Most agents need no more than the default
@@ -73,6 +82,15 @@ pub async fn run(app: &App, args: &AddArgs) -> Result<ExitCode> {
     let named = args.agents.iter().map(|id| agents::find(id)).collect::<Result<Vec<&Agent>, _>>()?;
     let snapshot = output::open(app, &args.source, &|_| {}).await?;
     let skills = choose(app, args, &snapshot)?;
+    if let Some(name) = &args.rename {
+        if index::slug(name).as_ref() != Some(name) {
+            bail!("`{name}` is not a usable name; use lowercase letters, digits and dashes");
+        }
+        if skills.len() != 1 {
+            bail!("--as renames one skill, but you chose {}", skills.len());
+        }
+    }
+    crate::tag::check(&args.tags)?;
     let location = locate(app, args)?;
     let agents = if named.is_empty() { default_agents(app, args, &location)? } else { named };
 
@@ -90,11 +108,18 @@ pub async fn run(app: &App, args: &AddArgs) -> Result<ExitCode> {
     let packages = app.engine.packages(&snapshot, &skills, args.copy, &on_download).await;
     progress.finish_and_clear();
 
+    let options = Options {
+        agents: &agents,
+        dry_run: args.dry_run,
+        name: args.rename.as_deref(),
+        tags: &args.tags,
+        ..Options::new(&app.paths.state)
+    };
     let progress = output::bar(app, "Installing", Some(skills.len() as u64));
     for (skill, package) in skills.into_iter().zip(packages) {
         let result = package.and_then(|mut package| {
             warnings.append(&mut package.warnings);
-            install::install(&location, &snapshot, skill, &package, &agents, &app.paths.state, args.dry_run)
+            install::install(&location, &snapshot, skill, &package, &options)
         });
         progress.inc(1);
         let (installed, error) = match result {
@@ -102,7 +127,7 @@ pub async fn run(app: &App, args: &AddArgs) -> Result<ExitCode> {
             Err(error) => (None, Some(error.to_string())),
         };
         outcomes.push(Outcome {
-            name: skill.name.clone(),
+            name: args.rename.clone().unwrap_or_else(|| skill.name.clone()),
             source_path: skill.path.clone(),
             action: installed.as_ref().map(|i| i.action),
             path: installed.as_ref().map(|i| i.path.clone()),
@@ -147,13 +172,24 @@ fn default_agents(app: &App, args: &AddArgs, location: &Location) -> Result<Vec<
 
 fn choose<'a>(app: &App, args: &AddArgs, snapshot: &'a Snapshot) -> Result<Vec<&'a Skill>> {
     let ask = app.interactive() && !args.yes;
+    if args.all {
+        if args.source.skill.is_some() {
+            bail!("name one skill or use --all, but not both");
+        }
+        let all = snapshot.index.skills().map(|(_, skill)| skill);
+        let chosen: Vec<_> = all.filter(|skill| !skill.duplicate || skill.preferred).collect();
+        if chosen.is_empty() {
+            bail!("{} has no skills", snapshot.repo);
+        }
+        return Ok(chosen);
+    }
     let selectors: Vec<_> = args.source.skill.iter().chain(&args.skills).collect();
     if selectors.is_empty() {
         if snapshot.index.skills().next().is_none() {
             bail!("{} has no skills", snapshot.repo);
         }
         if !ask {
-            bail!("name a skill, as in {0}#<skill>. `scil browse {0}` lists them", snapshot.repo);
+            bail!("name a skill, as in {0}#<skill>, or use --all. `scil browse {0}` lists them", snapshot.repo);
         }
         let picked = scil_tui::pick(&snapshot.index, "Which skills?", "nothing was installed")?;
         if picked.is_empty() {

@@ -84,6 +84,44 @@ pub fn errors<'a>(errors: impl Iterator<Item = &'a str>) {
     }
 }
 
+/// How a change to one skill went.
+#[derive(Serialize)]
+pub struct Change {
+    pub name: String,
+    /// What was done, unless it failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub done: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl Change {
+    pub fn new<E: ToString>(name: &str, result: Result<String, E>) -> Self {
+        let (done, error) = match result {
+            Ok(done) => (Some(done), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        Self { name: name.to_owned(), done, error }
+    }
+}
+
+/// Reports changes, one line for each skill, and works out the exit code.
+pub fn changes(app: &App, dry_run: bool, changes: &[Change]) -> std::process::ExitCode {
+    if app.json {
+        json(&serde_json::json!({ "dryRun": dry_run, "skills": changes }));
+    } else {
+        let prefix = if dry_run { "(dry run) " } else { "" };
+        let line = |change: &Change| Some(format!("{prefix}{}: {}\n", change.name, change.done.as_ref()?));
+        text(&clean(&changes.iter().filter_map(line).collect::<String>()));
+        for change in changes {
+            if let Some(error) = &change.error {
+                eprintln!("error: {}: {}", clean(&change.name), clean(error));
+            }
+        }
+    }
+    exit_code(changes.iter().map(|change| change.error.is_none()))
+}
+
 /// Success, failure, or partial success.
 pub fn exit_code(succeeded: impl Iterator<Item = bool>) -> std::process::ExitCode {
     let (good, bad): (Vec<bool>, Vec<bool>) = succeeded.partition(|ok| *ok);

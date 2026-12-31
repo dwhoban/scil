@@ -11,6 +11,9 @@ use crate::{
     source::{Repo, http::git_blob_sha, is_commit},
 };
 
+/// The directories the cache consists of.
+const AREAS: &[&str] = &["blobs", "index", "refs"];
+
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
@@ -27,6 +30,29 @@ pub struct CachedRef {
 impl Cache {
     pub fn new(root: PathBuf) -> Self {
         Self { root }
+    }
+
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    /// The number of files, and their size in bytes.
+    pub fn size(&self) -> (usize, u64) {
+        let files = AREAS.iter().flat_map(|area| walkdir::WalkDir::new(self.root.join(area))).flatten();
+        let sizes = files.filter(|e| e.file_type().is_file()).filter_map(|e| e.metadata().ok()).map(|meta| meta.len());
+        sizes.fold((0, 0), |(count, total), size| (count + 1, total + size))
+    }
+
+    /// Deletes everything scil has downloaded, and nothing else that may be in the directory.
+    pub fn clear(&self) -> Result<()> {
+        for area in AREAS {
+            let dir = self.root.join(area);
+            match std::fs::remove_dir_all(&dir) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(crate::Error::io(dir)(e)),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     pub fn blob(&self, sha: &str) -> Option<Vec<u8>> {

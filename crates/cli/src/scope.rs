@@ -49,6 +49,21 @@ impl ScopeArgs {
         })
     }
 
+    /// Finds the one installed skill called `name`. The project wins.
+    pub fn one(&self, app: &App, name: &str) -> Result<(Location, LockEntry)> {
+        let mut all = Vec::new();
+        for place in self.places(app)? {
+            let lock = LockFile::read(&place.lock_path())?;
+            if let Some(entry) = lock.skill(name) {
+                return Ok((place, entry.clone()));
+            }
+            all.extend(lock.skills().map(|entry| entry.name.clone()));
+        }
+        let near = all.iter().find(|other| other.contains(name) || name.contains(other.as_str()));
+        let hint = near.map(|near| format!("; did you mean {near}?")).unwrap_or_default();
+        bail!("`{name}` is not installed{hint}")
+    }
+
     /// Finds the installed skills that `selectors` name, or all of them if there are none, and the
     /// scope they are in. If both scopes have them, asks `question` or fails; without a question,
     /// the project wins.
@@ -85,14 +100,19 @@ impl ScopeArgs {
     }
 }
 
-/// A selector is a skill's name, or a source for everything from there. Fails with the first
+/// A selector is a skill's name, `tag:` and a tag, or a source for everything from there. Fails with the first
 /// one that matches nothing.
 fn select<'s>(location: &Location, lock: &LockFile, selectors: &'s [String]) -> Result<Vec<LockEntry>, &'s str> {
     let is_from = |entry: &LockEntry, selector: &str| {
         let source = selector.parse::<SourceSpec>();
         source.is_ok_and(|source| source.skill.is_none() && source.repo.is_source_of(entry, location))
     };
-    let matches = |entry: &LockEntry, selector: &str| entry.name == selector || is_from(entry, selector);
+    let has_tag = |entry: &LockEntry, selector: &str| {
+        selector.strip_prefix("tag:").is_some_and(|tag| entry.tags.iter().any(|t| t == tag))
+    };
+    let matches = |entry: &LockEntry, selector: &str| {
+        entry.name == selector || has_tag(entry, selector) || is_from(entry, selector)
+    };
     if let Some(unknown) = selectors.iter().find(|s| !lock.skills().any(|entry| matches(entry, s))) {
         return Err(unknown);
     }

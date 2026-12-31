@@ -46,6 +46,11 @@ fn find(location: &Location, name: &str, agent: &Agent) -> Result<Option<Link>> 
     Ok(Some(Link { path, to, exists }))
 }
 
+/// Every link that `agents` should have for one skill, whatever is there now.
+pub(super) fn all<'a>(location: &Location, name: &str, agents: &[&'a Agent]) -> Vec<(&'a Agent, Link)> {
+    agents.iter().filter_map(|agent| Some((*agent, find(location, name, agent).ok()??))).collect()
+}
+
 /// Creates the links that are missing. If one fails, none are left behind.
 pub(super) fn create(links: &[Link]) -> Result<Vec<PathBuf>> {
     let mut made = Vec::new();
@@ -104,7 +109,7 @@ pub(super) fn remove(location: &Location, name: &str, agents: &[&Agent]) -> Resu
     Ok(())
 }
 
-fn delete(link: &Path) -> io::Result<()> {
+pub(super) fn delete(link: &Path) -> io::Result<()> {
     if cfg!(windows) { fs::remove_dir(link) } else { fs::remove_file(link) }
 }
 

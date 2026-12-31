@@ -1,10 +1,11 @@
-use std::{collections::BTreeMap, fs, path::PathBuf, process::ExitCode};
+use std::{collections::BTreeMap, path::PathBuf, process::ExitCode};
 
 use anyhow::Result;
 use clap::Args;
 use scil_core::{
+    adopt,
     install::{self, State},
-    lock::{LockFile, Policy},
+    lock::{LockEntry, LockFile, Policy},
     scope::{Location, Scope},
 };
 use serde::Serialize;
@@ -13,6 +14,9 @@ use crate::{App, output, scope::ScopeArgs};
 
 #[derive(Args)]
 pub struct ListArgs {
+    /// Show only skills with one of these tags (repeatable)
+    #[arg(short, long = "tag", value_name = "NAME", value_delimiter = ',')]
+    tags: Vec<String>,
     #[command(flatten)]
     scope: ScopeArgs,
 }
@@ -38,10 +42,11 @@ struct Listed {
     policy: Policy,
     state: State,
     agents: Vec<String>,
+    tags: Vec<String>,
 }
 
 pub fn run(app: &App, args: &ListArgs) -> Result<ExitCode> {
-    let places = args.scope.places(app)?.iter().map(read).collect::<Result<Vec<_>>>()?;
+    let places = args.scope.places(app)?.iter().map(|place| read(place, &args.tags)).collect::<Result<Vec<_>>>()?;
     if app.json {
         output::json(&places);
         return Ok(ExitCode::SUCCESS);
@@ -55,9 +60,10 @@ pub fn run(app: &App, args: &ListArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn read(location: &Location) -> Result<Place> {
+fn read(location: &Location, tags: &[String]) -> Result<Place> {
     let lock = LockFile::read(&location.lock_path())?;
-    let skills = lock.skills().map(|entry| {
+    let wanted = |entry: &&LockEntry| tags.is_empty() || entry.tags.iter().any(|tag| tags.contains(tag));
+    let skills = lock.skills().filter(wanted).map(|entry| {
         Ok(Listed {
             name: entry.name.clone(),
             source: entry.source.id.clone(),
@@ -66,18 +72,11 @@ fn read(location: &Location) -> Result<Place> {
             policy: entry.policy,
             state: install::state(location, entry)?,
             agents: entry.targets.clone(),
+            tags: entry.tags.clone(),
         })
     });
     let skills = skills.collect::<Result<Vec<_>>>()?;
-    let mut unmanaged: Vec<_> = fs::read_dir(location.skills_dir())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|dir| dir.path().join("SKILL.md").is_file())
-        .map(|dir| dir.file_name().to_string_lossy().into_owned())
-        .filter(|name| lock.skill(name).is_none())
-        .collect();
-    unmanaged.sort();
+    let unmanaged = if tags.is_empty() { adopt::unmanaged(location, &lock) } else { vec![] };
     Ok(Place { scope: location.scope, dir: location.skills_dir(), skills, unmanaged })
 }
 
@@ -101,7 +100,8 @@ fn render(place: &Place) -> String {
                 State::Changed => "changed",
                 State::Missing => "files missing",
             };
-            out += format!("    {:width$}  {note}", skill.name).trim_end();
+            let tags: Vec<_> = skill.tags.iter().map(|tag| format!("tag:{tag}")).collect();
+            out += format!("    {:width$}  {}", skill.name, [note, &tags.join(" ")].join(" ").trim()).trim_end();
             out.push('\n');
         }
     }

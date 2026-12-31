@@ -806,3 +806,185 @@ async fn folders_can_be_copied_instead() {
     let run = world.scil(&["browse", "./nothing"]);
     assert!(run.code == 1 && run.stderr.contains("is not a folder"), "{run:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn versions_can_be_compared_rolled_back_and_pinned() {
+    let world = World::new().await;
+    world.publish(C1, &repo()).await;
+    world.scil(&["add", "o/r#a", "--skill", "b"]);
+    let run = world.scil(&["outdated"]);
+    assert!(run.code == 0 && run.stdout.contains("everything is up to date"), "{run:?}");
+    let run = world.scil(&["rollback", "a"]);
+    assert!(run.code == 1 && run.stderr.contains("no earlier version"), "{run:?}");
+
+    let next = [File("skills/a/SKILL.md", "100644", A2), File("skills/b/SKILL.md", "100644", B)];
+    world.publish(C2, &next).await;
+    world.contents(C1, &repo()).await;
+    let before = world.lock(&world.project());
+    let run = world.scil(&["outdated"]);
+    assert!(run.code == 3 && run.stdout.contains("a  default branch (1111111) → default branch (2222222)"), "{run:?}");
+    let run = world.scil(&["diff", "a"]);
+    assert!(run.stdout.contains("-description: Does a\n+description: Does more\n"), "{run:?}");
+    assert!(run.stdout.contains("--- a/run.sh\n+++ /dev/null"), "{run:?}");
+    assert_eq!(world.lock(&world.project()), before, "looking changes nothing");
+
+    let run = world.scil(&["pin", "a"]);
+    assert!(run.code == 0 && run.stdout.contains("a: pinned to 1111111"), "{run:?}");
+    assert_eq!(world.scil(&["outdated"]).code, 0);
+    let run = world.scil(&["unpin", "a", "--ref", "main"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    assert_eq!(world.lock(&world.project())["entries"][0]["ref"], "main");
+    world.get("/repos/o/r/commits/nope", ResponseTemplate::new(422)).await;
+    assert_eq!(world.scil(&["unpin", "a", "--ref", "nope"]).code, 1);
+    assert_eq!(world.scil(&["unpin", "a"]).code, 0);
+
+    world.scil(&["update"]);
+    let file = world.project().join(".agents/skills/a/SKILL.md");
+    assert_eq!(fs::read_to_string(&file).unwrap(), A2);
+    assert!(world.scil(&["diff", "a", "--previous"]).stdout.contains("+description: Does a\n"));
+    fs::write(&file, "mine").unwrap();
+    let run = world.scil(&["rollback", "a"]);
+    assert!(run.code == 1 && run.stderr.contains("local changes"), "{run:?}");
+    let run = world.scil(&["rollback", "a", "--force"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), A);
+    assert_eq!(world.lock(&world.project())["entries"][0]["commit"], C1);
+    assert_eq!(world.scil(&["rollback", "a"]).code, 0);
+    assert_eq!(fs::read_to_string(&file).unwrap(), A2, "twice is back to the start");
+
+    fs::write(&file, "mine").unwrap();
+    let run = world.scil(&["update", "a"]);
+    assert!(run.code == 1 && run.stderr.contains("scil diff"), "{run:?}");
+    let run = world.scil(&["update", "a", "--force"]);
+    assert!(run.code == 0 && fs::read_to_string(&file).unwrap() == A2, "{run:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn outdated_mentions_versions_newer_than_a_pin() {
+    let world = World::new().await;
+    world.refs(&[("HEAD", C2), ("refs/tags/v1.0.0", C1), ("refs/tags/v1.1.0", C2)]).await;
+    world.contents(C1, &repo()).await;
+    world.contents(C2, &repo()).await;
+    world.scil(&["add", "o/r@v1.0.0#a"]);
+    let run = world.scil(&["outdated"]);
+    assert!(run.code == 0 && run.stdout.contains("a  v1.0.0, pinned; v1.1.0 is available"), "{run:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn skills_can_be_renamed_tagged_and_added_all_at_once() {
+    let world = World::new().await;
+    world.publish(C1, &repo()).await;
+    let run = world.scil(&["add", "o/r", "--all", "--tag", "team"]);
+    assert!(run.code == 0 && run.stdout.contains("installed 2 skills"), "{run:?}");
+    let run = world.scil(&["add", "o/r#a", "--as", "mine"]);
+    assert!(run.code == 0 && run.stdout.contains("installed mine"), "{run:?}");
+    assert_eq!(names(&world.lock(&world.project())), ["a", "b", "mine"]);
+    assert_eq!(world.scil(&["add", "o/r#a", "--as", "../x"]).code, 1);
+
+    world.publish(C2, &[File("skills/a/SKILL.md", "100644", A2), File("skills/b/SKILL.md", "100644", B)]).await;
+    let run = world.scil(&["update", "mine"]);
+    assert!(run.stdout.contains("updated mine"), "{run:?}");
+    assert_eq!(fs::read_to_string(world.project().join(".agents/skills/mine/SKILL.md")).unwrap(), A2);
+
+    let run = world.scil(&["tag", "mine", "--add", "x,team", "--remove", "x"]);
+    assert!(run.stdout.contains("mine: team"), "{run:?}");
+    let listed = world.scil(&["list", "--tag", "team"]).stdout;
+    assert!(listed.contains("mine  tag:team") && listed.contains("    b  tag:team"), "{listed}");
+    let run = world.scil(&["info", "mine"]);
+    assert!(
+        run.stdout.contains("name there a\n") && run.stdout.contains("before     default branch (1111111)"),
+        "{run:?}"
+    );
+    assert_eq!(world.scil(&["info", "mine", "--json"]).json()["state"], "installed");
+    assert!(world.scil(&["info", "min"]).stderr.contains("did you mean mine?"));
+    assert_eq!(world.scil(&["remove", "tag:team"]).code, 0);
+    assert!(names(&world.lock(&world.project())).is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_can_be_added_and_taken_away_later() {
+    let world = World::new().await;
+    world.publish(C1, &repo()).await;
+    world.scil(&["add", "o/r", "--all"]);
+    let link = world.project().join(".claude/skills/a");
+    let run = world.scil(&["link", "-a", "claude-code"]);
+    assert!(run.code == 0 && link.is_symlink(), "{run:?}");
+    assert_eq!(world.scil(&["doctor"]).code, 0);
+
+    fs::remove_file(&link).unwrap();
+    let run = world.scil(&["doctor"]);
+    assert!(run.code == 3 && run.stdout.contains("the link for claude-code is missing"), "{run:?}");
+    assert!(run.stdout.contains("fix: scil install a\n"), "{run:?}");
+    assert_eq!(world.scil(&["install", "a"]).code, 0);
+    assert!(link.is_symlink());
+
+    let run = world.scil(&["unlink", "a", "-a", "claude-code"]);
+    assert!(run.code == 0 && !link.is_symlink(), "{run:?}");
+    assert!(world.project().join(".claude/skills/b").is_symlink());
+    assert_eq!(world.lock(&world.project())["entries"][0]["targets"], json!(["opencode"]));
+    let run = world.scil(&["unlink", "a", "-a", "codex"]);
+    assert!(run.code == 1 && run.stderr.contains("reads .agents/skills itself"), "{run:?}");
+
+    std::os::unix::fs::symlink("nowhere", &link).unwrap();
+    fs::write(world.project().join(".agents/skills/b/SKILL.md"), "mine").unwrap();
+    let run = world.scil(&["doctor", "--json"]);
+    assert_eq!((run.code, run.json()[0]["problems"].as_array().unwrap().len()), (3, 2), "{run:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn skills_from_elsewhere_can_be_adopted() {
+    let world = World::new().await;
+    world.publish(C2, &[File("skills/a/SKILL.md", "100644", A2), File("skills/b/SKILL.md", "100644", B)]).await;
+    world.contents(C1, &[File("skills/a/SKILL.md", "100644", A)]).await;
+    let skills = world.project().join(".agents/skills");
+    write_skill(&skills.join("a"), A);
+    write_skill(&skills.join("b"), "mine");
+    write_skill(&skills.join("c"), "?");
+    write_skill(&world.home().join("dev/own"), A);
+    std::os::unix::fs::symlink(world.home().join("dev/own"), skills.join("own")).unwrap();
+    fs::create_dir_all(world.project().join(".claude/skills")).unwrap();
+    std::os::unix::fs::symlink("../../.agents/skills/a", world.project().join(".claude/skills/a")).unwrap();
+    let foreign = json!({"version": 2, "skills": {
+        "a": {"source": "o/r", "sourceType": "github", "commit": C1, "skillPath": "skills/a/SKILL.md", "computedHash": ""},
+        "b": {"source": "o/r", "sourceType": "github", "computedHash": ""},
+    }});
+    fs::write(world.project().join("skills-lock.json"), foreign.to_string()).unwrap();
+
+    let run = world.scil(&["adopt", "--dry-run"]);
+    assert!(run.code == 2 && !world.project().join(".agents/skills.lock.json").exists(), "{run:?}");
+    let run = world.scil(&["adopt"]);
+    assert_eq!(run.code, 2, "{run:?}");
+    assert!(
+        run.stderr.contains("not the same as in o/r") && run.stderr.contains("c: its source is unknown"),
+        "{run:?}"
+    );
+    let lock = world.lock(&world.project());
+    assert_eq!(names(&lock), ["a", "own"]);
+    let a = &lock["entries"][0];
+    assert_eq!((&a["commit"], &a["ref"], &a["policy"]), (&json!(C1), &json!("HEAD"), &json!("auto")));
+    assert_eq!(a["targets"], json!(["claude-code", "opencode"]));
+    assert_eq!(
+        (&lock["entries"][1]["linked"], &lock["entries"][1]["source"]["id"]),
+        (&json!(true), &json!("~/dev/own"))
+    );
+    assert!(world.scil(&["update", "a"]).stdout.contains("updated a"));
+
+    let run = world.scil(&["adopt", "b", "--force"]);
+    assert!(run.code == 0 && run.stdout.contains("replacing its files"), "{run:?}");
+    assert_eq!(fs::read_to_string(skills.join("b/SKILL.md")).unwrap(), B);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cache_can_be_emptied() {
+    let world = World::new().await;
+    world.publish(C1, &repo()).await;
+    world.scil(&["add", "o/r#a"]);
+    assert!(world.scil(&["cache", "--json"]).json()["files"].as_u64().unwrap() > 0);
+    fs::write(world.home().join(".cache/scil/other"), "").unwrap();
+    assert_eq!(world.scil(&["cache", "clean"]).code, 0);
+    assert_eq!(world.scil(&["cache", "--json"]).json()["files"], 0);
+    assert!(world.home().join(".cache/scil/other").exists());
+    assert!(world.scil(&["completions", "zsh"]).stdout.contains("#compdef scil"));
+}

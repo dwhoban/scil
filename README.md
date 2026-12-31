@@ -14,6 +14,9 @@ scil add ./skills#name                          # link to a folder; edits show a
 scil list                                       # what is installed, here and globally
 scil install                                    # restore everything in the lock file
 scil update                                     # bring installed skills up to date
+scil outdated                                   # what has a newer version
+scil diff atmos-terraform                       # what an update would change
+scil rollback atmos-terraform                   # undo the last update
 scil remove                                     # pick skills to remove
 scil remove cloudposse/atmos                    # remove everything from one repository
 ```
@@ -37,11 +40,27 @@ scil remove cloudposse/atmos                    # remove everything from one rep
   inside the project are recorded relative to it, so they work for everyone.
 - Symlinks inside a skill become copies. Links that leave the repository are skipped.
 
+## More commands
+
+| Command | Does |
+|---|---|
+| `add --all`, `--as NAME`, `--tag NAME` | Install every skill, rename one, or label them |
+| `pin`, `unpin [--ref BRANCH]` | Keep a version, or follow new ones (or a branch) again |
+| `link -a AGENT`, `unlink -a AGENT` | Add or remove one agent for installed skills |
+| `tag SKILL --add NAME` | Label skills. `tag:NAME` then works wherever a skill does, as in `scil update tag:team` |
+| `info SKILL` | Everything about one installed skill |
+| `doctor` | Find missing files, broken links and other trouble, and how to fix it |
+| `adopt [--from SOURCE]` | Take charge of skills installed by hand or by `npx skills`, if their files match the source |
+| `cache [clean]` | Show or delete downloads |
+| `completions SHELL` | Print completions, as in `scil completions zsh > ~/.zfunc/_scil` |
+
+`scil COMMAND --help` lists every option.
+
 ## Full-screen app
 
 `scil` on its own shows your project and global skills beside a preview of each one. Press `o` to
 open a repository, `space` to select skills or whole groups, `i` to install, `u` to check for
-updates, `x` to remove, `/` to filter and `?` for every key. It asks before changing anything.
+updates, `d` to see what changed, `b` to roll back, `p` to pin, `x` to remove, `/` to filter and `?` for every key. It asks before changing anything.
 
 ## GitLab
 
@@ -69,7 +88,8 @@ scil refuses servers that are not listed, and sends each token only to its own s
 | `SCIL_OFFLINE` | Use only the cache |
 | `SCIL_CACHE_DIR` | Default: `$XDG_CACHE_HOME/scil`, or `~/.cache/scil` |
 
-Exit codes: `0` success, `1` failure, `2` only some skills were changed, `64` wrong usage.
+Exit codes: `0` success, `1` failure, `2` only some skills were changed or checked,
+`3` `outdated` or `doctor` found something, `64` wrong usage.
 
 ## Development
 

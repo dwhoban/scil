@@ -36,6 +36,16 @@ pub enum Error {
     LocallyModified(PathBuf),
     #[error("`{name}` is already installed from {existing}")]
     InstalledFromElsewhere { name: String, existing: String },
+    #[error("{} is not the same as in {source_name}. --force replaces it", .path.display())]
+    Differs { path: PathBuf, source_name: String },
+    #[error("cannot compare `{name}`: {reason}")]
+    CannotCompare { name: String, reason: String },
+    #[error("cannot pin `{name}`: {reason}")]
+    CannotPin { name: String, reason: String },
+    #[error("`{0}` has no earlier version to go back to")]
+    NoPrevious(String),
+    #[error("{0} reads .agents/skills itself, so skills cannot be hidden from it. Remove them instead")]
+    NeedsNoLink(String),
     #[error("`{0}` is not installed")]
     NotInstalled(String),
     #[error("{} is not a valid lock file: {reason}", .path.display())]

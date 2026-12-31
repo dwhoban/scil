@@ -18,6 +18,9 @@ pub struct UpdateArgs {
     skills: Vec<String>,
     #[command(flatten)]
     scope: ScopeArgs,
+    /// Discard local changes
+    #[arg(short, long)]
+    force: bool,
     /// Show what would change without changing it
     #[arg(long)]
     dry_run: bool,
@@ -59,7 +62,7 @@ pub async fn run(app: &App, args: &UpdateArgs) -> Result<ExitCode> {
             show(done, total);
         }
     };
-    let result = update::update(&app.engine, &location, entries, &app.paths.state, args.dry_run, &on).await;
+    let result = update::update(&app.engine, &location, entries, &app.paths.state, args.dry_run, args.force, &on).await;
     bar.finish_and_clear();
 
     let code = output::exit_code(result.skills.iter().map(|o| o.error.is_none()));
@@ -91,6 +94,9 @@ fn print(report: &Report, location: &Location) {
     }
     output::text(&output::clean(&out));
     output::errors(report.skills.iter().filter_map(|skill| skill.error.as_deref()));
+    if report.skills.iter().any(|skill| skill.error.as_ref().is_some_and(|e| e.contains("local changes"))) {
+        eprintln!("note: `scil diff` shows what would change; --force discards local changes");
+    }
     output::warn(&report.warnings);
     let missing: Vec<_> = with(Status::Missing).map(|skill| skill.name.as_str()).collect();
     if !missing.is_empty() {

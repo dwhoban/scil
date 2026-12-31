@@ -24,6 +24,9 @@ const HELP: &[(&str, &str)] = &[
     ("o", "open a repository"),
     ("i", "install the selected skills"),
     ("u", "check for updates, for the selected skills or all"),
+    ("d", "show what an update would change in one skill"),
+    ("b", "go back to the version before the last update"),
+    ("p", "pin the selected skills to their version, or unpin them"),
     ("x", "remove the selected skills"),
     ("q", "quit"),
 ];
@@ -228,7 +231,11 @@ fn draw_popup(app: &App, popup: &Popup, frame: &mut Frame<'_>) {
         }
         Popup::Open { input, known, at } => {
             keys = &[("enter", "open"), ("↑↓", "choose"), ("esc", "cancel")];
-            text.push_line(Line::from(vec!["owner/repo or URL: ".into(), clean(input).bold(), "▏".fg(ACCENT)]));
+            text.push_line(Line::from(vec![
+                "owner/repo, URL or ./folder: ".into(),
+                clean(input).bold(),
+                "▏".fg(ACCENT),
+            ]));
             if !known.is_empty() {
                 text.extend(["".into(), Line::from("Installed from:".dim())]);
                 text.extend(known.iter().enumerate().map(|(n, name)| option(*at == Some(n), "", name)));

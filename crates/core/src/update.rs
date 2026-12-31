@@ -8,7 +8,7 @@ use serde::Serialize;
 use crate::{
     Download, Engine, Result, Snapshot,
     index::Skill,
-    install::{self, Action},
+    install::{self, Action, Options},
     lock::{LockEntry, Policy},
     scope::Location,
     source::{Kind, Repo},
@@ -85,13 +85,15 @@ impl Outcome {
     }
 }
 
-/// Updates `entries`. With `dry_run`, finds out what would change but changes nothing.
+/// Updates `entries`. With `dry_run`, finds out what would change but changes nothing. With `force`,
+/// discards local changes.
 pub async fn update(
     engine: &Engine,
     location: &Location,
     entries: Vec<LockEntry>,
     state_dir: &Path,
     dry_run: bool,
+    force: bool,
     on: &dyn Fn(Progress),
 ) -> Report {
     // Deleting a skill by hand is a choice, so updating does not bring it back.
@@ -167,7 +169,10 @@ pub async fn update(
             // Lets whoever is showing the progress do so.
             tokio::task::yield_now().await;
             let result = package.and_then(|package| {
-                let updated = install::update(location, snapshot, skill, &package, state_dir, dry_run)?;
+                let updated = {
+                    let options = Options { dry_run, force, name: Some(&entry.name), ..Options::new(state_dir) };
+                    install::update(location, snapshot, skill, &package, &options)?
+                };
                 Ok((updated.action, package.warnings))
             });
             done += 1;
@@ -186,19 +191,19 @@ pub async fn update(
     Report { skills: outcomes, warnings }
 }
 
-async fn open(engine: &Engine, location: &Location, entry: &LockEntry) -> Result<Snapshot> {
+pub async fn open(engine: &Engine, location: &Location, entry: &LockEntry) -> Result<Snapshot> {
     let repo = Repo::of(entry, location)?;
     let reference = (entry.policy == Policy::Pin).then_some(entry.reference.as_str());
     engine.open(&repo, reference, &|_| {}).await
 }
 
 /// Finds an installed skill in a newer commit: at the same path, or by name if it moved.
-fn locate<'a>(snapshot: &'a Snapshot, entry: &LockEntry) -> Option<&'a Skill> {
+pub fn locate<'a>(snapshot: &'a Snapshot, entry: &LockEntry) -> Option<&'a Skill> {
     let index = &snapshot.index;
     let mut all = index.skills().map(|(_, skill)| skill).chain(index.hidden.iter().map(|hidden| &hidden.skill));
-    let same_path = all.find(|skill| skill.path == entry.source.path && skill.name == entry.name);
-    same_path.or_else(|| match index.find(&entry.name).as_slice() {
-        [only] if only.name == entry.name => Some(only),
+    let same_path = all.find(|skill| skill.path == entry.source.path && skill.name == entry.source_name());
+    same_path.or_else(|| match index.find(entry.source_name()).as_slice() {
+        [only] if only.name == entry.source_name() => Some(only),
         _ => None,
     })
 }

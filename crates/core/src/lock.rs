@@ -45,6 +45,17 @@ pub struct LockSource {
     pub path: String,
 }
 
+/// The version a skill had before its last update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Previous {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub commit: String,
+    pub path: String,
+    pub content_hash: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LockEntry {
@@ -64,8 +75,22 @@ pub struct LockEntry {
     /// The skill is a link to its folder, so it has no contents of its own to check.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub linked: bool,
+    /// The skill's own name, if it was installed under another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Previous>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
+}
+
+impl LockEntry {
+    /// The name the skill has in its repository.
+    pub fn source_name(&self) -> &str {
+        self.original_name.as_deref().unwrap_or(&self.name)
+    }
 }
 
 impl Default for LockFile {
@@ -103,6 +128,10 @@ impl LockFile {
         self.entries.iter().filter(|e| e.kind == EntryType::Skill)
     }
 
+    pub(crate) fn skill_mut(&mut self, name: &str) -> Option<&mut LockEntry> {
+        self.entries.iter_mut().find(|e| e.kind == EntryType::Skill && e.name == name)
+    }
+
     pub(crate) fn remove_skill(&mut self, name: &str) {
         self.entries.retain(|e| e.kind != EntryType::Skill || e.name != name);
     }
@@ -115,7 +144,7 @@ impl LockFile {
     }
 }
 
-fn is_file_name(name: &str) -> bool {
+pub fn is_file_name(name: &str) -> bool {
     let mut parts = Path::new(name).components();
     !name.contains(['/', '\\', ':', '\0']) && matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None))
 }
@@ -153,7 +182,7 @@ mod tests {
         "opencode"
       ],
       "installedAt": "2026-12-30T10:12:00Z",
-      "tags": [
+      "future": [
         "from-the-future"
       ]
     }

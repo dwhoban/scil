@@ -6,6 +6,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+similar.workspace = true
 blake3.workspace = true
 etcetera.workspace = true
 fd-lock.workspace = true

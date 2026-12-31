@@ -5,6 +5,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+### Added
+
+- `outdated` lists skills with a newer version, and exits with 3 if there are any. It also mentions
+  versions newer than a pinned one.
+- `diff` shows what an update would change; `diff --previous` shows what the last one changed.
+- `rollback` returns to the version before the last update. Updates made by earlier releases of scil
+  cannot be rolled back, as they did not record it.
+- `pin` and `unpin`, and `unpin --ref` to follow a branch.
+- `link` and `unlink` add or remove agents for installed skills.
+- `info` describes one skill, and `doctor` finds missing files, broken links and other trouble.
+- `adopt` takes charge of skills that `npx skills` or you installed, if their files match the source.
+- `tag`, `add --tag` and `list --tag`. Commands accept `tag:NAME` wherever they accept a skill.
+- `add --all`, `add --as NAME` and `update --force`.
+- `cache` and `cache clean`, and `completions` for your shell.
+- In the full-screen app: `d` compares, `b` rolls back and `p` pins.
+
 ## [0.2.0] - 2026-12-31
 
 ### Added
