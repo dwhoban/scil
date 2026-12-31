@@ -12,13 +12,15 @@ pub fn is_version(reference: &str) -> bool {
 
 /// A short name for a version: its tag or branch, and the commit unless a version tag says enough.
 pub fn version(reference: &str, commit: &str) -> String {
-    let short = commit.get(..7).unwrap_or(commit);
+    let hash = commit.strip_prefix("sha256:").unwrap_or(commit);
+    let short = hash.get(..7).unwrap_or(hash);
     match reference {
         // Folders have no versions.
-        "" => "local folder".to_owned(),
+        "" if commit.is_empty() => "local folder".to_owned(),
         "HEAD" => format!("default branch ({short})"),
         _ if is_version(reference) => reference.to_owned(),
         _ if commit.starts_with(reference) => short.to_owned(),
+        _ if commit.is_empty() => reference.to_owned(),
         _ => format!("{reference} ({short})"),
     }
 }

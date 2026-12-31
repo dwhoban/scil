@@ -906,6 +906,7 @@ mod tests {
             skills: names.iter().map(skill).collect(),
         };
         Snapshot {
+            files: "o/r".parse::<SourceSpec>().unwrap().repo,
             repo: "o/r".parse::<SourceSpec>().unwrap().repo,
             reference: "v1.1.0".into(),
             pinned: false,

@@ -8,11 +8,11 @@ use super::{
 };
 use crate::{
     Result,
-    source::{Repo, http::git_blob_sha, is_commit},
+    source::{Kind, Repo, http::git_blob_sha, is_commit, is_exact},
 };
 
 /// The directories the cache consists of.
-const AREAS: &[&str] = &["blobs", "index", "refs", "catalogue"];
+const AREAS: &[&str] = &["blobs", "index", "refs", "catalogue", "git"];
 
 #[derive(Debug, Clone)]
 pub struct Cache {
@@ -91,7 +91,7 @@ impl Cache {
     }
 
     fn tree_path(&self, repo: &Repo, commit: &str) -> Option<PathBuf> {
-        is_commit(commit).then(|| self.repo_dir("index", repo).join(format!("{commit}.json")))
+        is_exact(commit).then(|| self.repo_dir("index", repo).join(format!("{}.json", commit.replace(':', "-"))))
     }
 
     fn ref_path(&self, repo: &Repo, reference: Option<&str>) -> PathBuf {
@@ -100,7 +100,10 @@ impl Cache {
     }
 
     fn repo_dir(&self, area: &str, repo: &Repo) -> PathBuf {
-        // Neither service tells upper and lower case apart. Not every file system allows colons.
+        if repo.kind == Kind::Git {
+            return self.root.join(area).join("git").join(blake3::hash(repo.path.as_bytes()).to_hex().as_str());
+        }
+        // None of the services tell upper and lower case apart. Not every file system allows colons.
         let host = self.root.join(area).join(repo.host.to_lowercase().replace(':', "_"));
         host.join(repo.path.to_lowercase())
     }

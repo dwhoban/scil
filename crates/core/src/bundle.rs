@@ -4,11 +4,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
+    cosign::Signer,
     index::slug,
     install::agents,
     lock::{LockEntry, Policy},
     scope::Location,
-    source::{Repo, SourceSpec},
+    source::{Kind, Repo, SourceSpec},
 };
 
 pub const FILE: &str = "skills.toml";
@@ -34,6 +35,11 @@ pub struct Item {
     pub agents: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(default, rename = "per-agent", skip_serializing_if = "std::ops::Not::not")]
+    pub per_agent: bool,
+    /// Who must have signed it. Keys should be web addresses, as files are not shared with the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer: Option<Signer>,
 }
 
 impl Bundle {
@@ -46,7 +52,11 @@ impl Bundle {
                 left_out.push(entry.name.clone());
                 continue;
             }
-            let reference = if entry.policy == Policy::Pin { format!("@{}", entry.reference) } else { String::new() };
+            let reference = if entry.policy == Policy::Pin && entry.source.kind != Kind::Plugin.as_str() {
+                format!("@{}", entry.reference)
+            } else {
+                String::new()
+            };
             // A skill at the top of a repository has no path.
             let skill = if entry.source.path.is_empty() { entry.source_name() } else { &entry.source.path };
             let needed = entry.targets.iter().filter(|id| *id != agents::DEFAULT);
@@ -55,6 +65,8 @@ impl Bundle {
                 name: entry.original_name.is_some().then(|| entry.name.clone()),
                 agents: needed.cloned().collect(),
                 tags: entry.tags.clone(),
+                signer: entry.signer.clone(),
+                per_agent: entry.per_agent,
             });
         }
         (Self { version: VERSION, skills }, left_out)

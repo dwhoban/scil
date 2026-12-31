@@ -1,9 +1,11 @@
 //! Where skills come from.
 
+pub mod git;
 pub mod github;
 pub mod gitlab;
 pub mod http;
 pub mod local;
+pub mod oci;
 
 use std::{
     fmt,
@@ -17,14 +19,22 @@ use crate::{
     scope::Location,
     store::{Tree, TreeEntry},
 };
+use git::Git;
 use github::GitHub;
 use gitlab::GitLab;
 use http::RemoteRef;
+use oci::{Blobs, Oci};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     GitHub,
     GitLab,
+    /// Any other git repository, read with the `git` command.
+    Git,
+    /// An artifact in a container registry.
+    Oci,
+    /// A Claude Code plugin.
+    Plugin,
     /// A folder on this machine.
     Local,
 }
@@ -35,6 +45,9 @@ impl Kind {
         match self {
             Self::GitHub => "github",
             Self::GitLab => "gitlab",
+            Self::Git => "git",
+            Self::Oci => "oci",
+            Self::Plugin => "claude-plugin",
             Self::Local => "local",
         }
     }
@@ -44,9 +57,10 @@ impl Kind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repo {
     pub kind: Kind,
-    /// Empty for folders.
+    /// The marketplace of a plugin. Empty for folders and other git repositories.
     pub host: String,
-    /// `owner/name`, with any subgroups in between, or the absolute path of a folder.
+    /// `owner/name`, with any subgroups in between; the address of another git repository; the name of
+    /// a plugin; or the absolute path of a folder.
     pub path: String,
 }
 
@@ -55,9 +69,19 @@ impl Repo {
         Self { kind: Kind::GitHub, host: "github.com".into(), path: path.to_owned() }
     }
 
+    /// A folder, resolved against `base`.
+    pub fn folder(path: &str, base: &Path) -> Self {
+        local_repo(path, base)
+    }
+
     /// The last part of its path.
     pub fn name(&self) -> &str {
-        self.path.trim_end_matches('/').rsplit('/').next().unwrap_or_default()
+        let name = self.path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+        if self.kind == Kind::Git {
+            let name = name.rsplit(':').next().unwrap_or_default();
+            return name.strip_suffix(".git").unwrap_or(name);
+        }
+        name
     }
 
     pub fn is_local(&self) -> bool {
@@ -88,8 +112,11 @@ impl Repo {
     }
 
     pub fn same_as(&self, other: &Self) -> bool {
-        let same_path =
-            if self.is_local() { self.path == other.path } else { self.path.eq_ignore_ascii_case(&other.path) };
+        let same_path = if matches!(self.kind, Kind::Local | Kind::Git | Kind::Plugin) {
+            self.path == other.path
+        } else {
+            self.path.eq_ignore_ascii_case(&other.path)
+        };
         self.kind == other.kind && self.host == other.host && same_path
     }
 
@@ -100,7 +127,12 @@ impl Repo {
         if kind == Kind::Local.as_str() {
             return Ok(local_repo(id, &location.root));
         }
-        if ![Kind::GitHub, Kind::GitLab].iter().any(|known| known.as_str() == kind) {
+        // Even if the settings now say that the server is a GitLab one.
+        if kind == Kind::Git.as_str() {
+            git::check_url(id).map_err(|reason| unknown(reason.to_owned()))?;
+            return Ok(Self { kind: Kind::Git, host: String::new(), path: id.to_owned() });
+        }
+        if ![Kind::GitHub, Kind::GitLab, Kind::Oci, Kind::Plugin].iter().any(|known| known.as_str() == kind) {
             return Err(unknown(format!("`{kind}` sources need a newer scil")));
         }
         let spec: SourceSpec = id.parse()?;
@@ -114,7 +146,9 @@ impl Repo {
 impl fmt::Display for Repo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind {
-            Kind::GitHub | Kind::Local => f.write_str(&self.path),
+            Kind::Oci => write!(f, "oci://{}/{}", self.host, self.path),
+            Kind::Plugin => write!(f, "{}@{}", self.path, self.host),
+            Kind::GitHub | Kind::Git | Kind::Local => f.write_str(&self.path),
             Kind::GitLab => write!(f, "{}/{}", self.host, self.path),
         }
     }
@@ -169,6 +203,23 @@ impl SourceSpec {
             return Ok(Self { repo: local_repo(rest, &cwd), reference: None, skill });
         }
 
+        if let Some(address) = rest.strip_prefix("oci://") {
+            let (repo, reference) = parse_oci(address).ok_or_else(|| bad("expected oci://registry/repository:tag"))?;
+            return Ok(Self { repo, reference, skill });
+        }
+        let user = rest.split_once(':').and_then(|(before, _)| before.split_once('@'));
+        if rest.starts_with("ssh://") || (user.is_some() && !rest.contains("://")) {
+            return Self::parse_git(rest, skill).map_err(bad);
+        }
+        if let Some((name, marketplace)) = rest.split_once('@')
+            && is_safe_name(name)
+            && is_safe_name(marketplace)
+            && !name.starts_with('-')
+        {
+            let repo = Repo { kind: Kind::Plugin, host: marketplace.to_owned(), path: name.to_owned() };
+            return Ok(Self { repo, reference: None, skill });
+        }
+
         let url = ["https://", "http://"].iter().find_map(|scheme| rest.strip_prefix(scheme));
         let is_url = url.is_some();
         let address = url.map_or(rest, |url| url.split('?').next().unwrap_or(url));
@@ -179,8 +230,13 @@ impl SourceSpec {
             (Kind::GitHub, host, after)
         } else if known(&host) {
             (Kind::GitLab, host, after)
+        } else if is_url && !after.contains("/-/") {
+            return Self::parse_git(rest, skill).map_err(bad);
         } else if is_url || (is_host(&host) && host.contains('.') && after.contains('/')) {
-            return Err(bad(&format!("{host} is not a known host. For a GitLab server, add it to scil's config.toml")));
+            return Err(bad(&format!(
+                "{host} is not a known host. If it is a GitLab server, add it to scil's config.toml. \
+                 For others, use the https:// address of the repository"
+            )));
         } else {
             (Kind::GitHub, "github.com".to_owned(), address)
         };
@@ -229,7 +285,46 @@ impl SourceSpec {
     }
 }
 
-fn is_safe_name(name: &str) -> bool {
+impl SourceSpec {
+    /// Any address that git understands, then perhaps `@` and a branch or tag.
+    fn parse_git(input: &str, skill: Option<String>) -> Result<Self, &'static str> {
+        // An `@` before the path belongs to a user name.
+        let start = input.find("://").map_or(0, |at| at + 3);
+        let path = start + input[start..].find(if start > 0 { '/' } else { ':' }).unwrap_or(0);
+        let (url, reference) = match input[path..].split_once('@') {
+            Some((_, "")) => return Err("nothing after `@`"),
+            Some((rest, reference)) => (&input[..path + rest.len()], Some(reference.to_owned())),
+            None => (input, None),
+        };
+        let url = url.trim_end_matches('/');
+        git::check_url(url)?;
+        if reference
+            .as_ref()
+            .is_some_and(|r| r.starts_with('-') || r.contains(|c: char| c.is_whitespace() || c.is_control()))
+        {
+            return Err("that is not a branch or tag");
+        }
+        Ok(Self { repo: Repo { kind: Kind::Git, host: String::new(), path: url.to_owned() }, reference, skill })
+    }
+}
+
+/// `registry/repository`, then `:tag`, `@tag` or `@sha256:digest`.
+fn parse_oci(address: &str) -> Option<(Repo, Option<String>)> {
+    let (host, rest) = address.split_once('/')?;
+    let (path, reference) = match rest.split_once('@').or_else(|| rest.split_once(':')) {
+        Some((path, reference)) => (path, Some(reference)),
+        None => (rest, None),
+    };
+    let is_part = |part: &str| is_safe_name(part) && !part.bytes().any(|b| b.is_ascii_uppercase());
+    let is_tag = |tag: &str| is_digest(tag) || (is_safe_name(tag) && !tag.starts_with(['-', '.']) && tag.len() <= 128);
+    if !is_host(host) || !path.split('/').all(is_part) || !reference.is_none_or(is_tag) {
+        return None;
+    }
+    let repo = Repo { kind: Kind::Oci, host: host.to_lowercase(), path: path.to_owned() };
+    Some((repo, reference.map(str::to_owned)))
+}
+
+pub(crate) fn is_safe_name(name: &str) -> bool {
     !name.is_empty()
         && !matches!(name, "." | "..")
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -246,12 +341,25 @@ pub fn is_commit(reference: &str) -> bool {
     reference.len() == 40 && reference.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// What identifies an artifact in a registry.
+pub fn is_digest(reference: &str) -> bool {
+    let hex = reference.strip_prefix("sha256:").unwrap_or_default();
+    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Something that always means the same files: a commit or a digest.
+pub fn is_exact(reference: &str) -> bool {
+    is_commit(reference) || is_digest(reference)
+}
+
 /// Every place skills can be read from.
 #[derive(Debug, Clone)]
 pub struct Remotes {
     pub github: GitHub,
     /// One for each server. Each has its own token, which only that server ever sees.
     pub gitlab: Vec<GitLab>,
+    pub git: Git,
+    pub oci: Oci,
 }
 
 impl Remotes {
@@ -266,7 +374,8 @@ impl Remotes {
         match repo.kind {
             Kind::GitHub => self.github.refs(repo, prefixes).await,
             Kind::GitLab => self.gitlab(repo)?.refs(repo, prefixes).await,
-            Kind::Local => Ok(vec![]),
+            Kind::Git => self.git.refs(repo, prefixes).await,
+            Kind::Oci | Kind::Plugin | Kind::Local => Ok(vec![]),
         }
     }
 
@@ -275,23 +384,40 @@ impl Remotes {
         match repo.kind {
             Kind::GitHub => self.github.commit(repo, reference).await,
             Kind::GitLab => self.gitlab(repo)?.commit(repo, reference).await,
-            Kind::Local => Err(Error::RefNotFound { repo: repo.to_string(), reference: reference.to_owned() }),
+            Kind::Git | Kind::Oci | Kind::Plugin | Kind::Local => {
+                Err(Error::RefNotFound { repo: repo.to_string(), reference: reference.to_owned() })
+            }
         }
     }
 
-    pub async fn tree(&self, repo: &Repo, commit: &str) -> Result<Tree> {
-        match repo.kind {
-            Kind::GitHub => self.github.tree(repo, commit).await,
-            Kind::GitLab => self.gitlab(repo)?.tree(repo, commit).await,
-            Kind::Local => local::tree(repo),
-        }
+    /// Lists the files at a commit. Artifacts come in one piece, so those bring their contents along.
+    pub async fn tree(&self, repo: &Repo, commit: &str) -> Result<(Tree, Blobs)> {
+        let tree = match repo.kind {
+            Kind::GitHub => self.github.tree(repo, commit).await?,
+            Kind::GitLab => self.gitlab(repo)?.tree(repo, commit).await?,
+            Kind::Git => self.git.tree(repo, commit).await?,
+            Kind::Oci => return self.oci.tree(repo, commit).await,
+            Kind::Plugin | Kind::Local => local::tree(repo)?,
+        };
+        Ok((tree, vec![]))
+    }
+
+    /// Fetches many files at once, for sources where one at a time is slow.
+    pub async fn prefetch(&self, repo: &Repo, commit: &str, entries: &[&TreeEntry]) -> Result<()> {
+        if repo.kind == Kind::Git { self.git.prefetch(repo, commit, entries).await } else { Ok(()) }
     }
 
     pub async fn blob(&self, repo: &Repo, commit: &str, entry: &TreeEntry) -> Result<Vec<u8>> {
         match repo.kind {
             Kind::GitHub => self.github.blob(repo, commit, entry).await,
             Kind::GitLab => self.gitlab(repo)?.blob(repo, commit, entry).await,
-            Kind::Local => local::blob(repo, entry),
+            Kind::Git => self.git.blob(repo, entry).await,
+            Kind::Oci => {
+                let (_, blobs) = self.oci.tree(repo, commit).await?;
+                let found = blobs.into_iter().find(|(sha, _)| *sha == entry.sha);
+                found.map(|(_, bytes)| bytes).ok_or_else(|| Error::HashMismatch { path: entry.path.clone() })
+            }
+            Kind::Plugin | Kind::Local => local::blob(repo, entry),
         }
     }
 }
@@ -335,6 +461,24 @@ mod tests {
     }
 
     #[test]
+    fn parses_other_kinds_of_sources() {
+        let some = |s: &str| Some(s.to_owned());
+        let https = "https://codeberg.org/a/b.git";
+        assert_eq!(parse(&format!("{https}@v1#x")), (https.into(), some("v1"), some("x")));
+        assert_eq!(parse("git@github.com:a/b.git@dev/x"), ("git@github.com:a/b.git".into(), some("dev/x"), None));
+        assert_eq!(parse("ssh://git@host:22/a/b#x"), ("ssh://git@host:22/a/b".into(), None, some("x")));
+        assert_eq!(parse("oci://ghcr.io/a/b:v1#x"), ("oci://ghcr.io/a/b".into(), some("v1"), some("x")));
+        assert_eq!(parse("oci://localhost:5000/a@v1"), ("oci://localhost:5000/a".into(), some("v1"), None));
+        assert_eq!(parse("tools@market#x"), ("tools@market".into(), None, some("x")));
+        let kind = |input: &str| SourceSpec::parse(input, &[]).unwrap().repo.kind;
+        assert_eq!(
+            [kind(https), kind("git@h:a"), kind("oci://h/a"), kind("a@b")],
+            [Kind::Git, Kind::Git, Kind::Oci, Kind::Plugin]
+        );
+        assert_eq!(SourceSpec::parse("git@h:b.git", &[]).unwrap().repo.name(), "b");
+    }
+
+    #[test]
     fn recognizes_folders() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -360,8 +504,16 @@ mod tests {
             "a/b@",
             "a b/c",
             "a/b@x y",
-            "https://example.com/a/b",
+            "http://example.com/a/b",
             "evil.com/a/b",
+            "oci://x",
+            "oci://ghcr.io/a/b:",
+            "oci://ghcr.io/a/../b:v1",
+            "a@",
+            "@b",
+            "https://u:p@example.com/a",
+            "https://example.com/a/-/tree/main",
+            "git@host:a@-x",
             "gitlab.com/a",
             "https://gitlab.com/a/../b",
             "https://gitlab.com/a/b/-/issues/1",

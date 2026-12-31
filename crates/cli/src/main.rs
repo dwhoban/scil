@@ -13,6 +13,7 @@ mod list;
 mod new;
 mod outdated;
 mod output;
+mod package;
 mod pin;
 mod prompt;
 mod remove;
@@ -29,7 +30,7 @@ use anyhow::Result;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use scil_core::{
     Engine, config,
-    source::{Remotes, github::GitHub, gitlab::GitLab},
+    source::{Remotes, git::Git, github::GitHub, gitlab::GitLab, oci::Oci},
     store::{Cache, Paths},
 };
 
@@ -109,6 +110,8 @@ enum Command {
     Bundle(bundle::BundleArgs),
     /// Install what a skills.toml lists, from a file or a repository. Never removes anything
     Sync(sync::SyncArgs),
+    /// Publish a folder of skills to a container registry, such as ghcr.io
+    Package(package::PackageArgs),
     /// Show how much is cached, or delete it
     Cache(cache::CacheArgs),
     /// Print a script that completes commands in your shell
@@ -142,7 +145,11 @@ impl App {
             gitlab.push(GitLab::new("gitlab.com", "https://gitlab.com", "GITLAB_TOKEN", env("GITLAB_TOKEN"))?);
         }
         let paths = Paths::from_env()?;
-        let engine = Engine::new(Remotes { github, gitlab }, Cache::new(paths.cache.clone()), args.offline);
+        let engine = Engine::new(
+            Remotes { github, gitlab, git: Git::new(paths.cache.clone()), oci: Oci::new()? },
+            Cache::new(paths.cache.clone()),
+            args.offline,
+        );
         Ok(Self { engine, paths, json: args.json })
     }
 
@@ -201,6 +208,7 @@ async fn main() -> ExitCode {
             Some(Command::Lint(args)) => lint::run(&app, args),
             Some(Command::Bundle(args)) => bundle::run(&app, args),
             Some(Command::Sync(args)) => sync::run(&app, args).await,
+            Some(Command::Package(args)) => package::run(&app, args).await,
             Some(Command::Cache(args)) => cache::run(&app, args),
             Some(Command::Completions { .. }) => unreachable!("handled above"),
         },

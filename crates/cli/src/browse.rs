@@ -81,9 +81,11 @@ fn render(snapshot: &Snapshot, hidden: &[HiddenSkill]) -> String {
     let index: &Index = &snapshot.index;
     let total = index.skills().count();
     let plural = if total == 1 { "" } else { "s" };
-    let commit = snapshot.tree.commit.get(..7).unwrap_or_default();
+    let commit = snapshot.tree.commit.trim_start_matches("sha256:").get(..7).unwrap_or_default();
     let version = match snapshot.reference.as_str() {
         "" => "local folder".to_owned(),
+        // Plugins have versions, but scil does not know their commits.
+        reference if commit.is_empty() => reference.to_owned(),
         "HEAD" => format!("{commit}, default branch"),
         reference if reference.starts_with(commit) => commit.to_owned(),
         reference => format!("{reference}, {commit}"),

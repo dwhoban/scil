@@ -1,7 +1,10 @@
 use std::io::Write;
 
 pub use scil_core::text::{clean, version};
-use scil_core::{Event, Result as CoreResult, Snapshot, index};
+use scil_core::{
+    Event, Result as CoreResult, Snapshot, index,
+    source::{Repo, SourceSpec},
+};
 use serde::Serialize;
 
 use crate::App;
@@ -23,8 +26,15 @@ pub fn warn(warnings: &[String]) {
     }
 }
 
+/// A folder that an argument names, even if it does not start with `./`.
+pub fn folder(argument: &str) -> CoreResult<Repo> {
+    let explicit = argument.starts_with(['.', '/', '~']);
+    let spec: SourceSpec = if explicit { argument.parse()? } else { format!("./{argument}").parse()? };
+    Ok(spec.repo)
+}
+
 /// Opens a repository, showing how many skills it has as soon as that is known.
-pub async fn open(app: &App, spec: &scil_core::source::SourceSpec, on: &dyn Fn(Event<'_>)) -> CoreResult<Snapshot> {
+pub async fn open(app: &App, spec: &SourceSpec, on: &dyn Fn(Event<'_>)) -> CoreResult<Snapshot> {
     let spinner =
         if app.show_progress() { indicatif::ProgressBar::new_spinner() } else { indicatif::ProgressBar::hidden() };
     spinner.enable_steady_tick(std::time::Duration::from_millis(80));

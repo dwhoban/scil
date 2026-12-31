@@ -1,7 +1,7 @@
 //! Reads repositories through the cache.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     sync::Arc,
 };
@@ -13,8 +13,11 @@ use tokio::sync::Semaphore;
 use crate::{
     Error, Result,
     index::{self, Index, Skill},
-    install::Package,
-    source::{Remotes, Repo, http::RemoteRef, is_commit},
+    install::{Options, Package, entry_agents},
+    lock::{LockFile, OwnCopy},
+    plugins,
+    scope::Location,
+    source::{Kind, Remotes, Repo, http::RemoteRef, is_exact},
     store::{Cache, CachedRef, EntryKind, Tree, TreeEntry},
 };
 
@@ -49,6 +52,8 @@ pub enum Event<'a> {
 #[derive(Debug)]
 pub struct Snapshot {
     pub repo: Repo,
+    /// Where its files are: `repo` itself, or the folder of a plugin.
+    pub files: Repo,
     /// The branch, tag or commit in use. `HEAD` is the default branch.
     pub reference: String,
     /// The user named the reference, rather than leaving the choice to scil.
@@ -82,22 +87,43 @@ impl Engine {
     /// Opens a repository. Without a `reference`, that is the newest version tag, or the default
     /// branch if there is no such tag or it has no skills.
     pub async fn open(&self, repo: &Repo, reference: Option<&str>, on: &dyn Fn(Event<'_>)) -> Result<Snapshot> {
-        let (found, tree, stale) = self.find(repo, reference).await?;
+        let mut files_in = repo.clone();
+        let mut version = None;
+        if repo.kind == Kind::Plugin {
+            let missing = || Error::Plugin {
+                id: repo.to_string(),
+                reason: "Claude Code has no files for it. If it is not installed, `scil add` does that".into(),
+            };
+            let plugin = plugins::find(repo).await?.ok_or_else(missing)?;
+            files_in =
+                Repo { kind: Kind::Local, host: String::new(), path: plugin.path.to_string_lossy().into_owned() };
+            version = Some(plugin.version);
+        }
+        let (found, tree, stale) = self.find(&files_in, reference).await?;
+        let found = version.unwrap_or(found);
         on(Event::Listed(&tree));
         let wanted = index::wanted_files(&tree);
-        let by_sha = self.fetch(repo, &tree.commit, &wanted, &|_| {}).await?;
+        let by_sha = self.fetch(&files_in, &tree.commit, &wanted, &|_| {}).await?;
         let files = wanted.iter().map(|e| (e.path.clone(), by_sha[&e.sha].clone())).collect();
         on(Event::Loaded);
         let index = index::build(repo, &tree, &files);
-        Ok(Snapshot { repo: repo.clone(), reference: found, pinned: reference.is_some(), tree, index, stale })
+        Ok(Snapshot {
+            files: files_in,
+            repo: repo.clone(),
+            reference: found,
+            pinned: reference.is_some(),
+            tree,
+            index,
+            stale,
+        })
     }
 
     /// Settles on a reference and lists its files. A warning says when that may be out of date.
     async fn find(&self, repo: &Repo, asked: Option<&str>) -> Result<(String, Tree, Option<String>)> {
         if repo.is_local() {
-            return Ok((String::new(), self.remotes.tree(repo, "").await?, None));
+            return Ok((String::new(), self.remotes.tree(repo, "").await?.0, None));
         }
-        if let Some(commit) = asked.filter(|r| is_commit(r)) {
+        if let Some(commit) = asked.filter(|r| is_exact(r)) {
             return Ok((commit.to_owned(), self.tree_at(repo, &commit.to_lowercase()).await?, None));
         }
         let cached = self.cache.reference(repo, asked);
@@ -126,6 +152,11 @@ impl Engine {
     }
 
     async fn find_named(&self, repo: &Repo, asked: &str) -> Result<(CachedRef, Tree)> {
+        if repo.kind == Kind::Oci {
+            let commit = self.remotes.oci.digest(repo, asked).await?;
+            let tree = self.tree_at(repo, &commit).await?;
+            return Ok((CachedRef { reference: asked.to_owned(), commit }, tree));
+        }
         // Like git, prefer a tag over a branch with the same name.
         let names = [asked.to_owned(), format!("refs/tags/{asked}"), format!("refs/heads/{asked}")];
         let refs = self.remotes.refs(repo, &names.each_ref().map(String::as_str)).await?;
@@ -138,6 +169,11 @@ impl Engine {
     }
 
     async fn find_newest(&self, repo: &Repo) -> Result<(CachedRef, Tree)> {
+        if repo.kind == Kind::Oci {
+            let tags = self.oci_tags(repo).await?;
+            let newest = newest_version(&tags).map_or("latest", |(tag, _)| tag);
+            return self.find_named(repo, newest).await;
+        }
         let refs = self.remotes.refs(repo, &[HEAD, "refs/tags/"]).await?;
         if let Some((tag, commit)) = newest_version(&refs) {
             let tree = self.tree_at(repo, commit).await?;
@@ -152,9 +188,15 @@ impl Engine {
         Ok((CachedRef { reference: HEAD.to_owned(), commit: commit.clone() }, tree))
     }
 
+    /// The tags of an artifact, like the ones of a repository but without what they stand for.
+    async fn oci_tags(&self, repo: &Repo) -> Result<Vec<RemoteRef>> {
+        let tag = |name: String| RemoteRef { name: format!("refs/tags/{name}"), commit: String::new() };
+        Ok(self.remotes.oci.tags(repo).await?.into_iter().map(tag).collect())
+    }
+
     async fn tree_at(&self, repo: &Repo, commit: &str) -> Result<Tree> {
         if repo.is_local() {
-            return self.remotes.tree(repo, "").await;
+            return Ok(self.remotes.tree(repo, "").await?.0);
         }
         if let Some(tree) = self.cache.tree(repo, commit) {
             return Ok(tree);
@@ -162,7 +204,10 @@ impl Engine {
         if self.offline {
             return Err(Error::Offline(format!("{repo}@{commit}")));
         }
-        let tree = self.remotes.tree(repo, commit).await?;
+        let (tree, blobs) = self.remotes.tree(repo, commit).await?;
+        for (sha, bytes) in blobs {
+            self.cache.put_blob(&sha, &bytes)?;
+        }
         self.cache.put_tree(repo, &tree)?;
         Ok(tree)
     }
@@ -191,6 +236,7 @@ impl Engine {
         }
         if !missing.is_empty() {
             on(Download::Needed(missing.len()));
+            self.remotes.prefetch(repo, commit, &missing).await?;
         }
         let downloads = missing.into_iter().map(async |entry| {
             let _permit = self.downloads.acquire().await.expect("the semaphore is never closed");
@@ -211,7 +257,7 @@ impl Engine {
     pub async fn skill_file(&self, snapshot: &Snapshot, skill: &Skill) -> Result<String> {
         let entry = snapshot.tree.entries.iter().find(|e| index::skill_dir(&e.path) == Some(skill.path.as_str()));
         let entry = entry.ok_or_else(|| Error::NotInstalled(skill.name.clone()))?;
-        let files = self.fetch(&snapshot.repo, &snapshot.tree.commit, &[entry], &|_| {}).await?;
+        let files = self.fetch(&snapshot.files, &snapshot.tree.commit, &[entry], &|_| {}).await?;
         Ok(String::from_utf8_lossy(&files[&entry.sha]).into_owned())
     }
 
@@ -224,8 +270,8 @@ impl Engine {
         copy: bool,
         on: &dyn Fn(Download),
     ) -> Vec<Result<Package>> {
-        if snapshot.repo.is_local() && !copy {
-            let folder = |skill: &&Skill| Path::new(&snapshot.repo.path).join(&skill.path);
+        if snapshot.files.is_local() && !copy {
+            let folder = |skill: &&Skill| Path::new(&snapshot.files.path).join(&skill.path);
             return skills.iter().map(|skill| Ok(Package::link(folder(skill)))).collect();
         }
         self.copies(snapshot, skills, on).await
@@ -233,7 +279,7 @@ impl Engine {
 
     /// Downloads several skills at once.
     async fn copies(&self, snapshot: &Snapshot, skills: &[&Skill], on: &dyn Fn(Download)) -> Vec<Result<Package>> {
-        join_all(skills.iter().map(|skill| self.package(&snapshot.repo, &snapshot.tree, &skill.name, &skill.path, on)))
+        join_all(skills.iter().map(|skill| self.package(&snapshot.files, &snapshot.tree, &skill.name, &skill.path, on)))
             .await
     }
 
@@ -245,11 +291,64 @@ impl Engine {
         skills: &[(&str, &str)],
         on: &dyn Fn(Download),
     ) -> Result<Vec<Result<Package>>> {
-        if !repo.is_local() && !is_commit(commit) {
+        if !matches!(repo.kind, Kind::Local | Kind::Plugin) && !is_exact(commit) {
             return Err(Error::RefNotFound { repo: repo.to_string(), reference: commit.to_owned() });
+        }
+        if repo.kind == Kind::Plugin {
+            // Only the version that Claude Code has now can be linked.
+            let snapshot = self.open(repo, None, &|_| {}).await?;
+            let folder = |path: &str| Path::new(&snapshot.files.path).join(path);
+            return Ok(skills.iter().map(|(_, path)| Ok(Package::link(folder(path)))).collect());
         }
         let tree = self.tree_at(repo, commit).await?;
         Ok(join_all(skills.iter().map(|(name, path)| self.package(repo, &tree, name, path, on))).await)
+    }
+
+    /// Adds the copies of a skill that its repository keeps in the directories of `options.agents`,
+    /// and of those it is installed for. Does nothing unless `per_agent` is set, now or before.
+    pub async fn add_own_copies(
+        &self,
+        snapshot: &Snapshot,
+        skill: &Skill,
+        package: &mut Package,
+        location: &Location,
+        options: &Options<'_>,
+        on: &dyn Fn(Download),
+    ) -> Result<()> {
+        let lock = LockFile::read(&location.lock_path())?;
+        let entry = lock.skill(options.name.unwrap_or(&skill.name));
+        if package.is_link() || !(options.per_agent || entry.is_some_and(|entry| entry.per_agent)) {
+            return Ok(());
+        }
+        let mut agents = options.agents.to_vec();
+        agents.extend(entry.map(entry_agents).unwrap_or_default());
+        let copies = snapshot.index.find(&skill.name);
+        for agent in agents.iter().filter(|agent| matches!(agent.link_dir(location), Ok(Some(_)))) {
+            let is_theirs =
+                |copy: &&&Skill| copy.path.rsplit_once('/').is_some_and(|(dir, _)| dir == agent.project_dir());
+            let Some(copy) = copies.iter().find(is_theirs).filter(|copy| copy.path != skill.path) else { continue };
+            let own = self.package(&snapshot.files, &snapshot.tree, &skill.name, &copy.path, on).await?;
+            if !own.same_files(package) {
+                package.own_copies.insert(agent.id.clone(), (copy.path.clone(), own));
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds the copies for single agents that a lock file lists, as they were at `commit`.
+    pub async fn add_recorded_copies(
+        &self,
+        repo: &Repo,
+        commit: &str,
+        name: &str,
+        recorded: &BTreeMap<String, OwnCopy>,
+        package: &mut Package,
+    ) -> Result<()> {
+        for (agent, copy) in recorded {
+            let own = self.packages_at(repo, commit, &[(name, &copy.path)], &|_| {}).await?.remove(0)?;
+            package.own_copies.insert(agent.clone(), (copy.path.clone(), own));
+        }
+        Ok(())
     }
 
     /// Downloads everything in a skill's directory.
@@ -332,13 +431,23 @@ impl Engine {
         if self.offline {
             return Ok(None);
         }
+        if repo.kind == Kind::Oci {
+            let tags = self.oci_tags(repo).await?;
+            let Some((tag, _)) = newest_version(&tags) else { return Ok(None) };
+            return Ok(Some((tag.to_owned(), self.remotes.oci.digest(repo, tag).await?)));
+        }
         let refs = self.remotes.refs(repo, &["refs/tags/"]).await?;
         Ok(newest_version(&refs).map(|(tag, commit)| (tag.to_owned(), commit.to_owned())))
     }
 
     /// Reads one file of a repository, such as a list of skills. `None` if there is no such file.
     pub async fn file(&self, repo: &Repo, reference: Option<&str>, path: &str) -> Result<Option<Vec<u8>>> {
-        let (_, tree, _) = self.find(repo, reference.or(Some(HEAD))).await?;
+        if repo.kind == Kind::Plugin {
+            return Ok(None);
+        }
+        // Artifacts have no default branch.
+        let reference = reference.or((repo.kind != Kind::Oci).then_some(HEAD));
+        let (_, tree, _) = self.find(repo, reference).await?;
         let Some(entry) = tree.entries.iter().find(|entry| entry.path == path && entry.kind.is_file()) else {
             return Ok(None);
         };
@@ -356,6 +465,10 @@ impl Engine {
             return Err(Error::RefNotFound { repo: repo.to_string(), reference: reference.to_owned() });
         }
         self.find_named(repo, reference).await.map(|_| ())
+    }
+
+    pub fn remotes(&self) -> &Remotes {
+        &self.remotes
     }
 
     /// Where downloads are kept.

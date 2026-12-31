@@ -15,10 +15,11 @@ use walkdir::WalkDir;
 
 use crate::{
     Error, Result, Snapshot,
+    cosign::Signer,
     index::{SKILL_FILE, Skill},
-    lock::{EntryType, LockEntry, LockFile, LockSource, Policy, Previous},
+    lock::{EntryType, LockEntry, LockFile, LockSource, OwnCopy, Policy, Previous},
     scope::Location,
-    source::Repo,
+    source::{Kind, Repo},
 };
 use agents::Agent;
 
@@ -29,13 +30,15 @@ pub struct Package {
     pub(crate) link: Option<PathBuf>,
     pub(crate) files: Vec<PackageFile>,
     pub warnings: Vec<String>,
+    /// Copies for single agents, with their paths in the repository.
+    pub(crate) own_copies: BTreeMap<String, (String, Package)>,
 }
 
 #[derive(Debug)]
 pub(crate) struct PackageFile {
-    path: String,
-    executable: bool,
-    bytes: Arc<[u8]>,
+    pub path: String,
+    pub executable: bool,
+    pub bytes: Arc<[u8]>,
 }
 
 impl Package {
@@ -58,8 +61,50 @@ impl Package {
     }
 
     /// The files by path.
-    pub fn contents(&self) -> BTreeMap<String, Vec<u8>> {
+    fn contents(&self) -> BTreeMap<String, Vec<u8>> {
         self.files.iter().map(|file| (file.path.clone(), file.bytes.to_vec())).collect()
+    }
+
+    /// The files by path, including those for single agents, for comparing with [`all_files`].
+    pub fn all_contents(&self) -> BTreeMap<String, Vec<u8>> {
+        let mut all = self.contents();
+        for (agent, (_, package)) in &self.own_copies {
+            all.extend(package.contents().into_iter().map(|(path, bytes)| (format!("for {agent}/{path}"), bytes)));
+        }
+        all
+    }
+
+    /// What the lock file says about the copies for single agents.
+    fn own_hashes(&self) -> BTreeMap<String, OwnCopy> {
+        let own = self.own_copies.iter();
+        own.map(|(agent, (path, package))| {
+            (agent.clone(), OwnCopy { path: path.clone(), content_hash: package.hash() })
+        })
+        .collect()
+    }
+
+    pub fn is_link(&self) -> bool {
+        self.link.is_some()
+    }
+
+    pub(crate) fn same_files(&self, other: &Self) -> bool {
+        self.hash() == other.hash()
+    }
+
+    /// Everything to write for a skill called `name`, and where.
+    fn parts(&self, location: &Location, name: &str) -> Vec<(PathBuf, &Self)> {
+        let own = self.own_copies.iter().map(|(agent, (_, package))| (links::own_copy(location, name, agent), package));
+        own.chain([(location.skills_dir().join(name), self)]).collect()
+    }
+
+    /// Whether everything is in place already.
+    fn is_installed(&self, location: &Location, name: &str) -> Result<bool> {
+        for (target, package) in self.parts(location, name) {
+            if !package.is_at(location, &target)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn hash(&self) -> String {
@@ -122,6 +167,16 @@ fn content_hash(files: BTreeMap<String, Vec<u8>>) -> String {
     format!("blake3:{}", hasher.finalize().to_hex())
 }
 
+/// The files of an installed skill, including those for single agents.
+pub fn all_files(location: &Location, entry: &LockEntry) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut all = installed_files(&location.skills_dir().join(&entry.name))?;
+    for agent in entry.own_copies.keys() {
+        let own = installed_files(&links::own_copy(location, &entry.name, agent))?;
+        all.extend(own.into_iter().map(|(path, bytes)| (format!("for {agent}/{path}"), bytes)));
+    }
+    Ok(all)
+}
+
 /// The hash of an installed skill, for spotting local changes.
 pub fn installed_hash(dir: &Path) -> Result<String> {
     Ok(content_hash(installed_files(dir)?))
@@ -182,10 +237,33 @@ pub enum State {
 }
 
 pub fn state(location: &Location, entry: &LockEntry) -> Result<State> {
+    let state = shared_state(location, entry)?;
+    if state != State::Installed {
+        return Ok(state);
+    }
+    for (agent, copy) in &entry.own_copies {
+        let dir = links::own_copy(location, &entry.name, agent);
+        if dir.symlink_metadata().is_err() {
+            return Ok(State::Missing);
+        }
+        if !dir.is_dir() || installed_hash(&dir)? != copy.content_hash {
+            return Ok(State::Changed);
+        }
+    }
+    Ok(State::Installed)
+}
+
+fn shared_state(location: &Location, entry: &LockEntry) -> Result<State> {
     let target = location.skills_dir().join(&entry.name);
     match fs::symlink_metadata(&target) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(State::Missing),
         Err(e) => Err(Error::io(&target)(e)),
+        // Only Claude Code knows where a plugin is, and moves it with each version.
+        Ok(meta) if is_plugin(entry) => Ok(match (meta.is_symlink(), target.join(SKILL_FILE).is_file()) {
+            (true, true) => State::Linked,
+            (true, false) => State::Broken,
+            _ => State::Changed,
+        }),
         Ok(_) if entry.linked => {
             let folder = linked_folder(location, entry)?;
             Ok(if !links::leads_to(&location.skills_dir(), &target, &folder) {
@@ -201,8 +279,20 @@ pub fn state(location: &Location, entry: &LockEntry) -> Result<State> {
     }
 }
 
+fn is_plugin(entry: &LockEntry) -> bool {
+    entry.source.kind == Kind::Plugin.as_str()
+}
+
+fn own_agents(entry: &LockEntry) -> Vec<String> {
+    entry.own_copies.keys().cloned().collect()
+}
+
 /// The folder a linked skill leads to.
 fn linked_folder(location: &Location, entry: &LockEntry) -> Result<PathBuf> {
+    if is_plugin(entry) {
+        let link = location.skills_dir().join(&entry.name);
+        return fs::read_link(&link).map_err(Error::io(link));
+    }
     let folder = PathBuf::from(Repo::of(entry, location)?.path);
     // An empty path would add a slash at the end.
     Ok(if entry.source.path.is_empty() { folder } else { folder.join(&entry.source.path) })
@@ -215,7 +305,7 @@ pub fn broken_link(location: &Location, entry: &LockEntry) -> Error {
 }
 
 /// The agents an entry is for. Skips any that only a newer scil knows.
-fn entry_agents(entry: &LockEntry) -> Vec<&'static Agent> {
+pub fn entry_agents(entry: &LockEntry) -> Vec<&'static Agent> {
     entry.targets.iter().filter_map(|id| agents::find(id).ok()).collect()
 }
 
@@ -233,11 +323,25 @@ pub struct Options<'a> {
     /// Install it under another name.
     pub name: Option<&'a str>,
     pub tags: &'a [String],
+    /// Who signed it, which the caller has checked. Remembered for updates.
+    pub signer: Option<&'a Signer>,
+    /// Remember to give agents the copies written for them.
+    pub per_agent: bool,
 }
 
 impl<'a> Options<'a> {
     pub fn new(state_dir: &'a Path) -> Self {
-        Self { agents: &[], state_dir, dry_run: false, force: false, take_over: false, name: None, tags: &[] }
+        Self {
+            agents: &[],
+            state_dir,
+            dry_run: false,
+            force: false,
+            take_over: false,
+            name: None,
+            tags: &[],
+            signer: None,
+            per_agent: false,
+        }
     }
 }
 
@@ -250,6 +354,9 @@ pub fn install(
     options: &Options<'_>,
 ) -> Result<Installed> {
     let Options { agents, state_dir, dry_run, .. } = *options;
+    // Claude Code sees its own plugins without links.
+    let agents: Vec<_> =
+        agents.iter().copied().filter(|a| snapshot.repo.kind != Kind::Plugin || a.id != "claude-code").collect();
     let name = options.name.unwrap_or(&skill.name);
     let lock_path = location.lock_path();
     let mut mutex;
@@ -268,10 +375,16 @@ pub fn install(
     {
         return Err(Error::InstalledFromElsewhere { name: name.to_owned(), existing: entry.source.id.clone() });
     }
+    if options.signer.is_none()
+        && previous.is_some_and(|entry| entry.signer.is_some() && entry.commit != snapshot.tree.commit)
+    {
+        let reason = "it was installed with a check, so repeat that check, or use `scil update`".to_owned();
+        return Err(Error::NotVerified { repo: snapshot.repo.to_string(), reason });
+    }
     let action = match (fs::symlink_metadata(&target), previous) {
         (Err(e), _) if e.kind() == io::ErrorKind::NotFound => Action::Install,
         (Err(e), _) => return Err(Error::io(&target)(e)),
-        (Ok(_), previous) if (previous.is_some() || options.take_over) && package.is_at(location, &target)? => {
+        (Ok(_), previous) if (previous.is_some() || options.take_over) && package.is_installed(location, name)? => {
             Action::Keep
         }
         (Ok(_), Some(_)) if options.force => Action::Update,
@@ -283,11 +396,20 @@ pub fn install(
         (Ok(meta), Some(entry)) if meta.is_dir() || entry.linked => return Err(Error::LocallyModified(target)),
         (Ok(_), _) => return Err(Error::NotOurs(target)),
     };
-    let links = links::plan(location, name, agents)?;
+    let own_copies = package.own_hashes();
+    let own: Vec<_> = own_copies.keys().cloned().collect();
+    let mut linked = agents.clone();
+    // Links may have to lead to another copy now.
+    if let Some(entry) = previous.filter(|entry| !entry.own_copies.keys().eq(own_copies.keys())) {
+        linked.extend(entry_agents(entry));
+    }
+    let links = links::plan(location, name, &own, &linked)?;
     if dry_run {
         let links = links.into_iter().filter(|link| !link.exists).map(|link| link.path).collect();
         return Ok(Installed { action, path: target, links });
     }
+    let dropped = previous.map(|entry| entry.own_copies.keys().filter(|agent| !own.contains(agent)).cloned());
+    let dropped: Vec<_> = dropped.into_iter().flatten().collect();
 
     let mut targets: Vec<_> = previous.map(|e| e.targets.clone()).unwrap_or_default();
     targets.extend(agents.iter().map(|agent| agent.id.clone()));
@@ -298,7 +420,7 @@ pub fn install(
     tags.sort();
     tags.dedup();
     let earlier = previous.and_then(|e| {
-        let replaced = e.content_hash != hash && !e.commit.is_empty();
+        let replaced = (e.content_hash != hash || e.own_copies != own_copies) && !e.commit.is_empty();
         if replaced { Some(version_of(e)) } else { e.previous.clone() }
     });
     let installed_at = previous.filter(|_| action == Action::Keep).map(|e| e.installed_at.clone());
@@ -322,6 +444,9 @@ pub fn install(
         targets,
         installed_at: installed_at.unwrap_or_else(now),
         linked: package.link.is_some(),
+        signer: options.signer.or(previous.and_then(|e| e.signer.as_ref())).cloned(),
+        per_agent: options.per_agent || previous.is_some_and(|e| e.per_agent),
+        own_copies,
         other: previous.map(|e| e.other.clone()).unwrap_or_default(),
     };
     lock.upsert(entry);
@@ -334,9 +459,35 @@ pub fn install(
     if action == Action::Keep {
         commit()?;
     } else {
-        replace_dir(location, &target, package, commit)?;
+        replace_all(location, &package.parts(location, name), &mut commit)?;
     }
-    Ok(Installed { action, path: target, links: made })
+    let links = made.into_iter().map(|link| link.path).collect();
+    for agent in dropped {
+        delete_dir(&links::own_copy(location, name, &agent))?;
+    }
+    Ok(Installed { action, path: target, links })
+}
+
+/// Deletes a directory that may be gone already.
+fn delete_dir(dir: &Path) -> Result<()> {
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::io(dir)(e)),
+        _ => Ok(()),
+    }
+}
+
+/// Swaps in several directories, then runs `commit`. If anything fails, all are put back.
+fn replace_all(
+    location: &Location,
+    parts: &[(PathBuf, &Package)],
+    commit: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    match parts {
+        [] => commit(),
+        [(target, package), rest @ ..] => {
+            replace_dir(location, target, package, || replace_all(location, rest, commit))
+        }
+    }
 }
 
 fn version_of(entry: &LockEntry) -> Previous {
@@ -345,6 +496,7 @@ fn version_of(entry: &LockEntry) -> Previous {
         commit: entry.commit.clone(),
         path: entry.source.path.clone(),
         content_hash: entry.content_hash.clone(),
+        own_copies: entry.own_copies.clone(),
     }
 }
 
@@ -359,8 +511,9 @@ pub fn update(
 ) -> Result<Installed> {
     let checked = install(location, snapshot, skill, package, &Options { dry_run: true, ..*options })?;
     let lock = LockFile::read(&location.lock_path())?;
-    let recorded =
-        lock.skill(options.name.unwrap_or(&skill.name)).is_some_and(|entry| entry.content_hash == package.hash());
+    let recorded = lock
+        .skill(options.name.unwrap_or(&skill.name))
+        .is_some_and(|entry| entry.content_hash == package.hash() && entry.own_copies == package.own_hashes());
     if options.dry_run || (checked.action == Action::Keep && recorded) {
         return Ok(checked);
     }
@@ -389,12 +542,13 @@ pub fn restore(
     let path = location.skills_dir().join(name);
     let action = match state(location, entry)? {
         State::Installed | State::Linked => Action::Keep,
+        State::Broken if is_plugin(entry) => Action::Update,
         State::Broken => return Err(broken_link(location, entry)),
         State::Missing => Action::Install,
         State::Changed if force => Action::Update,
         State::Changed => return Err(Error::LocallyModified(path)),
     };
-    let links = links::plan(location, name, &entry_agents(entry))?;
+    let links = links::plan(location, name, &own_agents(entry), &entry_agents(entry))?;
     if dry_run {
         let links = links.into_iter().filter(|link| !link.exists).map(|link| link.path).collect();
         return Ok(Installed { action, path, links });
@@ -408,18 +562,25 @@ pub fn restore(
         commit()?;
     } else {
         let link;
-        let package = if entry.linked {
+        let package = if is_plugin(entry) {
+            package.filter(|package| package.link.is_some())
+        } else if entry.linked {
             link = Package::link(linked_folder(location, entry)?);
             if !link.link.as_ref().is_some_and(|folder| folder.join(SKILL_FILE).is_file()) {
                 return Err(broken_link(location, entry));
             }
             Some(&link)
         } else {
-            package.filter(|package| package.link.is_none() && package.hash() == entry.content_hash)
+            package.filter(|package| {
+                package.link.is_none()
+                    && package.hash() == entry.content_hash
+                    && package.own_hashes() == entry.own_copies
+            })
         };
-        replace_dir(location, &path, package.ok_or_else(|| Error::LockMismatch(name.to_owned()))?, commit)?;
+        let package = package.ok_or_else(|| Error::LockMismatch(name.to_owned()))?;
+        replace_all(location, &package.parts(location, name), &mut commit)?;
     }
-    Ok(Installed { action, path, links: made })
+    Ok(Installed { action, path, links: made.into_iter().map(|link| link.path).collect() })
 }
 
 /// Swaps a skill with the version it had before its last update. Doing it twice changes nothing.
@@ -447,14 +608,24 @@ pub fn roll_back(
     if options.dry_run {
         return Ok(earlier);
     }
-    let package = package.filter(|package| package.link.is_none() && package.hash() == earlier.content_hash);
+    let package = package.filter(|package| {
+        package.link.is_none() && package.hash() == earlier.content_hash && package.own_hashes() == earlier.own_copies
+    });
     let package = package.ok_or_else(|| Error::LockMismatch(name.to_owned()))?;
     entry.previous = Some(version_of(entry));
     entry.reference = earlier.reference.clone();
     entry.commit = earlier.commit.clone();
     entry.source.path = earlier.path.clone();
     entry.content_hash = earlier.content_hash.clone();
-    replace_dir(location, &target, package, || lock.write(&lock_path))?;
+    let before = std::mem::replace(&mut entry.own_copies, earlier.own_copies.clone());
+    let links = links::plan(location, name, &own_agents(entry), &entry_agents(entry))?;
+    replace_all(location, &package.parts(location, name), &mut || {
+        let made = links::create(&links)?;
+        lock.write(&lock_path).inspect_err(|_| links::undo(&made))
+    })?;
+    for agent in before.keys().filter(|agent| !earlier.own_copies.contains_key(*agent)) {
+        delete_dir(&links::own_copy(location, name, agent))?;
+    }
     Ok(earlier)
 }
 
@@ -478,7 +649,9 @@ pub fn link(
     state_dir: &Path,
     dry_run: bool,
 ) -> Result<Vec<PathBuf>> {
-    let planned = links::plan(location, name, agents)?;
+    let lock = LockFile::read(&location.lock_path())?;
+    let entry = lock.skill(name).ok_or_else(|| Error::NotInstalled(name.to_owned()))?;
+    let planned = links::plan(location, name, &own_agents(entry), agents)?;
     if dry_run {
         return Ok(planned.into_iter().filter(|link| !link.exists).map(|link| link.path).collect());
     }
@@ -489,7 +662,7 @@ pub fn link(
         entry.targets.dedup();
     };
     edit(location, name, state_dir, add).inspect_err(|_| links::undo(&made))?;
-    Ok(made)
+    Ok(made.into_iter().map(|link| link.path).collect())
 }
 
 /// Takes an installed skill away from some agents, but keeps it for the others.
@@ -511,16 +684,24 @@ pub fn unlink(
     let mut staying = entry.clone();
     staying.targets.retain(|id| !going(id));
     // Some agents share a directory, and so a link.
-    let kept: Vec<_> =
-        links::all(location, name, &entry_agents(&staying)).into_iter().map(|(_, link)| link.path).collect();
-    let links = links::all(location, name, agents).into_iter().map(|(_, link)| link);
+    let kept: Vec<_> = links::all(location, name, &own_agents(entry), &entry_agents(&staying))
+        .into_iter()
+        .map(|(_, link)| link.path)
+        .collect();
+    let links = links::all(location, name, &own_agents(entry), agents).into_iter().map(|(_, link)| link);
     let mut paths: Vec<_> = links.filter(|link| link.exists && !kept.contains(&link.path)).map(|l| l.path).collect();
     paths.sort();
     paths.dedup();
     if !dry_run {
-        edit(location, name, state_dir, |entry| entry.targets.retain(|id| !going(id)))?;
+        edit(location, name, state_dir, |entry| {
+            entry.targets.retain(|id| !going(id));
+            entry.own_copies.retain(|id, _| !going(id));
+        })?;
         for path in &paths {
             links::delete(path).map_err(Error::io(path))?;
+        }
+        for agent in entry.own_copies.keys().filter(|id| going(id)) {
+            delete_dir(&links::own_copy(location, name, agent))?;
         }
     }
     Ok(paths)
@@ -537,7 +718,7 @@ pub struct AgentLink {
 
 /// The links an installed skill should have.
 pub fn agent_links(location: &Location, entry: &LockEntry) -> Vec<AgentLink> {
-    let links = links::all(location, &entry.name, &entry_agents(entry));
+    let links = links::all(location, &entry.name, &own_agents(entry), &entry_agents(entry));
     let link = |(agent, link): (&Agent, links::Link)| AgentLink {
         agent: agent.id.clone(),
         path: link.path,
@@ -549,7 +730,7 @@ pub fn agent_links(location: &Location, entry: &LockEntry) -> Vec<AgentLink> {
 /// Agents that have a link to a skill, whether or not the lock file knows.
 pub fn linked_agents(location: &Location, name: &str) -> Vec<&'static Agent> {
     let all: Vec<_> = agents::all().iter().collect();
-    links::all(location, name, &all).into_iter().filter(|(_, link)| link.exists).map(|(agent, _)| agent).collect()
+    links::all(location, name, &[], &all).into_iter().filter(|(_, link)| link.exists).map(|(agent, _)| agent).collect()
 }
 
 #[derive(Debug)]
@@ -578,6 +759,7 @@ pub fn remove(location: &Location, name: &str, state_dir: &Path, force: bool, dr
     }
     let was_missing = state == State::Missing;
     let agents = entry_agents(entry);
+    let own = own_agents(entry);
     if !dry_run {
         lock.remove_skill(name);
         if was_missing {
@@ -585,7 +767,10 @@ pub fn remove(location: &Location, name: &str, state_dir: &Path, force: bool, dr
         } else {
             remove_dir(&target, || lock.write(&lock_path))?;
         }
-        links::remove(location, name, &agents)?;
+        links::remove(location, name, &own, &agents)?;
+        for agent in own {
+            delete_dir(&links::own_copy(location, name, &agent))?;
+        }
     }
     Ok(Removed { path: target, was_missing })
 }

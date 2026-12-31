@@ -96,6 +96,7 @@ impl World {
             .args(args)
             .current_dir(self.project())
             .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", self.home().join("bin").display()))
             .env("HOME", self.home())
             .env("XDG_CACHE_HOME", self.home().join(".cache"))
             .env("XDG_STATE_HOME", self.home().join(".state"))
@@ -723,7 +724,7 @@ async fn gitlab_servers_work_like_github() {
     assert!(!requests.is_empty() && requests.iter().all(|r| !r.headers.contains_key("authorization")));
 
     // A cloned project cannot make scil talk to a server nobody named.
-    let run = world.scil_with(&["browse", "https://evil.example.com/a/b"], &env);
+    let run = world.scil_with(&["browse", "evil.example.com/a/b"], &env);
     assert!(run.code == 64 && run.stderr.contains("config.toml"), "{run:?}");
     configure(&world, "nope = 1");
     let run = world.scil(&["list"]);
@@ -1065,4 +1066,297 @@ async fn a_team_can_share_a_list_of_skills() {
     assert!(run.code == 1 && run.stderr.contains("but the list says v1") && run.stderr.contains("mine"), "{run:?}");
     fs::write(&file, "version = 1\n[[skill]]\nsource = \"~/secret#b\"\n").unwrap();
     assert_eq!(world.scil(&["sync", "list.toml"]).code, 1, "lists cannot name folders");
+}
+
+/// Runs git in `dir`, and returns what it prints.
+#[cfg(unix)]
+fn git(dir: &Path, args: &[&str]) -> String {
+    let who = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main"];
+    let mut command = std::process::Command::new("git");
+    // The settings of whoever runs the tests may sign commits, which can ask for a password.
+    command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+    let output = command.current_dir(dir).args(who).args(args).output().unwrap();
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// Puts a program in the way of a real one.
+#[cfg(unix)]
+fn fake(world: &World, name: &str, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = world.home().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join(name), format!("#!/bin/sh\n{script}")).unwrap();
+    fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn any_git_repository_works() {
+    let world = World::new().await;
+    let upstream = world.home().join("upstream");
+    write_skill(&upstream.join("skills/a"), A);
+    write_skill(&upstream.join("skills/b"), B);
+    std::os::unix::fs::symlink("../b/SKILL.md", upstream.join("skills/a/other.md")).unwrap();
+    git(&upstream, &["init", "-q"]);
+    git(&upstream, &["config", "uploadpack.allowFilter", "true"]);
+    git(&upstream, &["add", "."]);
+    git(&upstream, &["commit", "-qm", "one"]);
+    git(&upstream, &["tag", "-am", "x", "v1.0.0"]);
+    let first = git(&upstream, &["rev-parse", "HEAD"]);
+    // The user's own git settings apply, which lets this test do without a server.
+    let to = format!(
+        "[url \"file://{}\"]\ninsteadOf = https://git.test/o/r.git\ninsteadOf = git@git.test:o/r.git\n",
+        upstream.display()
+    );
+    fs::write(world.home().join(".gitconfig"), to).unwrap();
+
+    let source = "https://git.test/o/r.git";
+    let run = world.scil(&["add", &format!("{source}#a")]);
+    assert_eq!(run.code, 0, "{run:?}");
+    let skill = world.project().join(".agents/skills/a");
+    assert_eq!(fs::read_to_string(skill.join("other.md")).unwrap(), B);
+    let lock = world.lock(&world.project());
+    let entry = &lock["entries"][0];
+    assert_eq!(entry["source"], json!({"kind": "git", "id": source, "path": "skills/a"}));
+    assert_eq!((&entry["ref"], &entry["commit"]), (&json!("v1.0.0"), &json!(first)), "tags lead to their commits");
+
+    write_skill(&upstream.join("skills/a"), A2);
+    git(&upstream, &["commit", "-qam", "two"]);
+    git(&upstream, &["tag", "v1.1.0"]);
+    let run = world.scil(&["update"]);
+    assert!(run.stdout.contains("updated a"), "{run:?}");
+    assert_eq!(world.scil(&["rollback", "a"]).code, 0);
+    assert_eq!(fs::read_to_string(skill.join("SKILL.md")).unwrap(), A);
+    world.scil(&["cache", "clean"]);
+    fs::remove_dir_all(&skill).unwrap();
+    let run = world.scil(&["install"]);
+    assert!(run.code == 0 && skill.join("SKILL.md").exists(), "{run:?}");
+    assert_eq!(world.scil(&["browse", source, "--offline", "--json"]).code, 1, "the newest was never cached again");
+
+    let run = world.scil(&["browse", "git@git.test:o/r.git@main", "--json"]);
+    assert_eq!(run.json()["total"], 2, "{run:?}");
+    let run = world.scil(&["browse", &format!("{source}@nope")]);
+    assert!(run.code == 1 && run.stderr.contains("nope"), "{run:?}");
+    let run = world.scil(&["remove", source]);
+    assert_eq!(run.code, 0, "{run:?}");
+}
+
+/// A container registry in memory. It wants a login, as real ones do.
+#[derive(Clone, Default)]
+struct Registry(std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>);
+
+impl wiremock::Respond for Registry {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let (path, auth) = (request.url.path(), request.headers.get("authorization"));
+        let host = format!("http://{}", request.headers["host"].to_str().unwrap());
+        if path == "/token" {
+            // me:secret
+            let known = auth.is_some_and(|a| a == "Basic bWU6c2VjcmV0");
+            assert!(request.url.query().unwrap().contains("scope=repository%3Ao%2Fskills%3Apull"));
+            return if known {
+                ResponseTemplate::new(200).set_body_json(json!({"token": "pass"}))
+            } else {
+                ResponseTemplate::new(401)
+            };
+        }
+        if auth.is_none_or(|a| a != "Bearer pass") {
+            let challenge = format!("Bearer realm=\"{host}/token\",service=\"s\"");
+            return ResponseTemplate::new(401).insert_header("www-authenticate", challenge.as_str());
+        }
+        let mut stored = self.0.lock().unwrap();
+        let path = path.strip_prefix("/v2/o/skills/").unwrap_or_else(|| panic!("{path}"));
+        match request.method.as_str() {
+            "POST" => ResponseTemplate::new(202).insert_header("location", "/v2/o/skills/upload?state=1"),
+            "PUT" => {
+                use sha2::Digest as _;
+                let hash = sha2::Sha256::digest(&request.body);
+                let digest: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+                let digest = format!("sha256:{digest}");
+                if path == "upload" {
+                    assert!(request.url.query_pairs().any(|(k, v)| k == "digest" && v == digest));
+                    stored.insert(format!("blobs/{digest}"), request.body.clone());
+                } else {
+                    stored.insert(format!("manifests/{digest}"), request.body.clone());
+                    stored.insert(path.to_owned(), request.body.clone());
+                }
+                ResponseTemplate::new(201)
+            }
+            _ if path == "tags/list" => {
+                let tags = stored.keys().filter_map(|k| k.strip_prefix("manifests/")).filter(|k| !k.contains(':'));
+                ResponseTemplate::new(200).set_body_json(json!({"tags": tags.collect::<Vec<_>>()}))
+            }
+            _ => match stored.get(path) {
+                Some(bytes) => ResponseTemplate::new(200).set_body_bytes(bytes.clone()),
+                None => ResponseTemplate::new(404),
+            },
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn skills_can_be_published_signed_and_installed_from_a_registry() {
+    let world = World::new().await;
+    let registry = Registry::default();
+    Mock::given(wiremock::matchers::any()).respond_with(registry.clone()).mount(&world.server).await;
+    let host = world.server.uri().replace("http://", "");
+    let source = format!("oci://{host}/o/skills");
+    let tagged = |tag: &str| format!("{source}:{tag}");
+    let mine = world.home().join("mine");
+    write_skill(&mine.join("a"), A);
+    fs::write(mine.join("a/run.sh"), "#!/bin/sh\n").unwrap();
+    fs::write(mine.join("private.txt"), "not a skill").unwrap();
+
+    let run = world.scil(&["package", "../mine", &tagged("v1.0.0")]);
+    assert!(run.code == 1 && run.stderr.contains("docker login"), "{run:?}");
+    fs::create_dir_all(world.home().join(".docker")).unwrap();
+    let login = json!({"auths": {&host: {"auth": "bWU6c2VjcmV0"}}});
+    fs::write(world.home().join(".docker/config.json"), login.to_string()).unwrap();
+
+    // Signs by adding to a list, and verifies by looking there.
+    let log = world.home().join("signed");
+    let script = "image=$(for a; do :; done; echo $a)\ncase $1 in\n\
+        sign) echo \"$2 $3 $image\" >> LOG;;\n\
+        verify) echo \"$2\" >> LOG.keys; grep -q \"$image\" LOG || { echo 'Error: no signatures found' >&2; exit 1; };;\nesac";
+    fake(&world, "cosign", &script.replace("LOG", log.to_str().unwrap()));
+    let run = world.scil(&["package", "../mine", &tagged("v1.0.0"), "--sign-key", "k.key", "--json"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    let digest = run.json()["digest"].as_str().unwrap().to_owned();
+    assert_eq!(fs::read_to_string(&log).unwrap(), format!("--yes --key=k.key {host}/o/skills@{digest}\n"));
+    assert!(registry.0.lock().unwrap().len() == 4, "a config, a layer, and the manifest twice");
+
+    fs::write(world.project().join("k.pub"), "key").unwrap();
+    let run = world.scil(&["add", &format!("{source}#a"), "--verify-key", "k.pub"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    let entry = world.lock(&world.project())["entries"][0].clone();
+    assert_eq!(entry["source"], json!({"kind": "oci", "id": source, "path": "a"}));
+    assert_eq!((&entry["ref"], &entry["commit"]), (&json!("v1.0.0"), &json!(digest)));
+    assert_eq!(entry["signer"], json!({"key": "./k.pub"}));
+    let key = fs::read_to_string(world.home().join("signed.keys")).unwrap();
+    assert_eq!(key, format!("--key={}\n", world.project().join("k.pub").display()));
+    assert!(world.scil(&["info", "a"]).stdout.contains("the owner of ./k.pub"));
+
+    // A new version that nobody signed is refused, however it is asked for.
+    write_skill(&mine.join("a"), A2);
+    assert_eq!(world.scil(&["package", "../mine", &tagged("v1.1.0")]).code, 0);
+    let run = world.scil(&["update"]);
+    assert!(run.code == 1 && run.stderr.contains("no signatures found"), "{run:?}");
+    let run = world.scil(&["add", &format!("{source}#a")]);
+    assert!(run.code == 1 && run.stderr.contains("repeat that check"), "{run:?}");
+    let skill = world.project().join(".agents/skills/a");
+    assert_eq!(fs::read_to_string(skill.join("SKILL.md")).unwrap(), A);
+    world.scil(&["package", "../mine", &tagged("v1.1.0"), "--sign-keyless"]);
+    let run = world.scil(&["update"]);
+    assert!(run.stdout.contains("updated a"), "{run:?}");
+    assert_eq!(world.lock(&world.project())["entries"][0]["signer"], entry["signer"]);
+
+    world.scil(&["cache", "clean"]);
+    fs::remove_dir_all(&skill).unwrap();
+    let run = world.scil(&["install"]);
+    assert!(run.code == 0 && fs::read_to_string(skill.join("SKILL.md")).unwrap() == A2, "{run:?}");
+    let run = world.scil(&["rollback", "a"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    let run = world.scil(&["browse", &format!("{source}@{digest}"), "--json"]);
+    assert_eq!((&run.json()["commit"], &run.json()["total"]), (&json!(digest), &json!(1)), "{run:?}");
+
+    write_skill(&mine.join("bad"), "---\nname: bad\n---\n");
+    let run = world.scil(&["package", "../mine", &tagged("v2.0.0")]);
+    assert!(run.code == 1 && run.stderr.contains("there is no description"), "{run:?}");
+    let run = world.scil(&["add", "o/r#a", "--verify-identity", "me"]);
+    assert_eq!(run.code, 64, "{run:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn plugins_are_installed_by_claude_and_linked_for_others() {
+    let world = World::new().await;
+    let versions = world.home().join("plugins");
+    write_skill(&versions.join("1.0/skills/a"), A);
+    write_skill(&versions.join("2.0/skills/a"), A2);
+    let script = "cd HOME\necho \"$*\" >> calls\ncase $2 in\n\
+        list) v=$(cat version 2>/dev/null) && echo \"[{\\\"id\\\":\\\"tools@market\\\",\\\"version\\\":\\\"$v\\\",\\\"scope\\\":\\\"project\\\",\\\"projectPath\\\":\\\"HOME/project\\\",\\\"installPath\\\":\\\"HOME/plugins/$v\\\"}]\" || echo '[]';;\n\
+        install) [ $3 = tools@market ] || { echo 'no such plugin' >&2; exit 1; }; echo 1.0 > version;;\n\
+        update) rm -rf plugins/1.0; echo 2.0 > version;;\nesac";
+    fake(&world, "claude", &script.replace("HOME", world.home().to_str().unwrap()));
+    let run = world.scil(&["add", "tools@market#a", "-a", "claude-code", "-a", "bob"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    let link = world.project().join(".agents/skills/a");
+    assert_eq!(fs::read_to_string(link.join("SKILL.md")).unwrap(), A);
+    assert!(!world.project().join(".claude/skills/a").exists(), "Claude Code sees its plugins already");
+    assert_eq!(fs::read_to_string(world.project().join(".bob/skills/a/SKILL.md")).unwrap(), A);
+    let calls = fs::read_to_string(world.home().join("calls")).unwrap();
+    assert!(calls.contains("plugin install tools@market --scope project"), "{calls}");
+    let entry = world.lock(&world.project())["entries"][0].clone();
+    assert_eq!(entry["source"], json!({"kind": "claude-plugin", "id": "tools@market", "path": "skills/a"}));
+    assert_eq!(entry["ref"], "1.0");
+
+    let run = world.scil(&["update"]);
+    assert!(run.code == 0 && run.stdout.contains("updated a"), "{run:?}");
+    assert_eq!(fs::read_to_string(link.join("SKILL.md")).unwrap(), A2);
+    assert_eq!(world.lock(&world.project())["entries"][0]["ref"], "2.0");
+    assert!(world.scil(&["update"]).stdout.contains("already up to date"));
+    assert_eq!(world.scil(&["doctor"]).code, 0);
+
+    fs::remove_file(&link).unwrap();
+    fs::remove_file(world.home().join("version")).unwrap();
+    write_skill(&versions.join("1.0/skills/a"), A);
+    let run = world.scil(&["install"]);
+    assert!(run.code == 0 && link.join("SKILL.md").exists(), "a fresh clone gets the plugin too: {run:?}");
+    let run = world.scil(&["remove", "a"]);
+    assert!(run.code == 0 && run.stderr.contains("claude plugin uninstall tools@market"), "{run:?}");
+    assert!(!link.is_symlink() && versions.join("1.0/skills/a/SKILL.md").exists());
+    let run = world.scil(&["add", "other@market#a"]);
+    assert!(run.code == 1 && run.stderr.contains("no such plugin"), "{run:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_can_get_the_copy_written_for_them() {
+    let world = World::new().await;
+    let for_claude = "---\nname: a\ndescription: For Claude\n---\n";
+    let both = |shared, claude| {
+        [File(".agents/skills/a/SKILL.md", "100644", shared), File(".claude/skills/a/SKILL.md", "100644", claude)]
+    };
+    world.publish(C1, &both(A, for_claude)).await;
+    let run = world.scil(&["add", "o/r#a", "--per-agent", "-a", "claude-code", "-a", "bob"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    let read = |dir: &str| fs::read_to_string(world.project().join(dir).join("a/SKILL.md")).unwrap();
+    assert_eq!([read(".agents/skills"), read(".bob/skills"), read(".claude/skills")], [A, A, for_claude]);
+    assert_eq!(world.scil(&["doctor"]).code, 0);
+    let lock = world.lock(&world.project());
+    assert_eq!(lock["entries"][0]["ownCopies"]["claude-code"]["path"], ".claude/skills/a");
+
+    // Adding it again without the option keeps the copy.
+    let run = world.scil(&["add", "o/r#.agents/skills/a"]);
+    assert!(run.stdout.contains("already up to date"), "{run:?}");
+    assert_eq!(world.lock(&world.project())["entries"][0]["ownCopies"], lock["entries"][0]["ownCopies"]);
+
+    let own = world.project().join(".agents/skills-for/claude-code/a");
+    fs::write(own.join("SKILL.md"), "mine").unwrap();
+    assert!(world.scil(&["list"]).stdout.contains("changed"));
+    let run = world.scil(&["remove", "a"]);
+    assert!(run.code == 1 && run.stderr.contains("local changes"), "{run:?}");
+    fs::remove_dir_all(&own).unwrap();
+    let run = world.scil(&["install"]);
+    assert!(run.code == 0 && read(".claude/skills") == for_claude, "{run:?}");
+
+    let newer = "---\nname: a\ndescription: Newer\n---\n";
+    world.publish(C2, &both(A, newer)).await;
+    assert!(world.scil(&["diff", "a"]).stdout.contains("+description: Newer"));
+    let run = world.scil(&["update"]);
+    assert!(run.stdout.contains("updated a") && read(".claude/skills") == newer, "{run:?}");
+    // Upstream drops the special copy, so the link leads to the shared one again, and back.
+    world.publish(C3, &both(A, A)).await;
+    assert_eq!(world.scil(&["update"]).code, 0);
+    assert!(read(".claude/skills") == A && !own.exists());
+    world.publish(C2, &both(A, newer)).await;
+    let run = world.scil(&["rollback", "a"]);
+    assert!(run.code == 0 && read(".claude/skills") == newer, "{run:?}");
+
+    assert_eq!(world.scil(&["unlink", "a", "-a", "claude-code"]).code, 0);
+    assert!(!own.exists() && !world.project().join(".claude/skills/a").is_symlink());
+    assert_eq!(world.scil(&["doctor"]).code, 0);
+    assert_eq!(world.scil(&["remove", "a"]).code, 0);
+    assert!(!world.project().join(".bob/skills/a").is_symlink());
 }

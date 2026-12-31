@@ -3,6 +3,7 @@ use std::{fmt::Write, fs, path::PathBuf, process::ExitCode};
 use anyhow::Result;
 use clap::Args;
 use scil_core::{
+    cosign::Signer,
     index::{SKILL_FILE, frontmatter},
     install::{self, AgentLink, State},
     lock::{LockEntry, Policy},
@@ -86,6 +87,14 @@ fn render(report: &Report) -> String {
     line("files", &report.path.display().to_string());
     line("installed", &entry.installed_at);
     line("agents", &entry.targets.join(", "));
+    match &entry.signer {
+        Some(Signer::Key { key }) => line("signed by", &format!("the owner of {key}")),
+        Some(Signer::Identity { identity, issuer }) => line("signed by", &format!("{identity} ({issuer})")),
+        None => {}
+    }
+    for (agent, copy) in &entry.own_copies {
+        line("own copy", &format!("{} for {agent}", copy.path));
+    }
     line("tags", &entry.tags.join(", "));
     for link in &report.links {
         let note = if link.works { "" } else { "  (missing or broken)" };

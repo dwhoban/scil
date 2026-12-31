@@ -5,13 +5,15 @@ use clap::Args;
 use scil_core::{
     Error, Result as CoreResult,
     bundle::{self, Bundle, Item},
+    cosign,
     install::{
         self, Options,
         agents::{self, Agent},
     },
     lock::{LockEntry, LockFile, Policy},
+    plugins,
     scope::Location,
-    source::SourceSpec,
+    source::{Kind, SourceSpec},
 };
 
 use crate::{
@@ -77,6 +79,9 @@ async fn add(app: &App, args: &SyncArgs, location: &Location, item: &Item) -> Co
     let wanted = spec.skill.as_deref().unwrap_or_default();
     let mut agents = vec![agents::find(agents::DEFAULT)?];
     agents.extend(agents_of(item)?);
+    if spec.repo.kind == Kind::Plugin && !args.dry_run && !app.engine.is_offline() {
+        plugins::install(&spec.repo, location).await?;
+    }
     let snapshot = app.engine.open(&spec.repo, spec.reference.as_deref(), &|_| {}).await?;
     let missing = |reason: &str| Error::CannotInstall { name: wanted.to_owned(), reason: reason.to_owned() };
     let skill = match snapshot.index.find(wanted).as_slice() {
@@ -84,14 +89,20 @@ async fn add(app: &App, args: &SyncArgs, location: &Location, item: &Item) -> Co
         [only] => *only,
         _ => return Err(missing("there are several copies; the list has to name one by its path")),
     };
-    let package = app.engine.packages(&snapshot, &[skill], false, &|_| {}).await.remove(0)?;
+    if let Some(signer) = &item.signer {
+        cosign::verify(&snapshot.repo, &snapshot.tree.commit, signer, location).await?;
+    }
+    let mut package = app.engine.packages(&snapshot, &[skill], false, &|_| {}).await.remove(0)?;
     let options = Options {
         agents: &agents,
         dry_run: args.dry_run,
         name: item.name.as_deref(),
         tags: &item.tags,
+        signer: item.signer.as_ref(),
+        per_agent: item.per_agent,
         ..Options::new(&app.paths.state)
     };
+    app.engine.add_own_copies(&snapshot, skill, &mut package, location, &options, &|_| {}).await?;
     let installed = install::install(location, &snapshot, skill, &package, &options)?;
     let version = output::version(&snapshot.reference, &snapshot.tree.commit);
     Ok(format!("installed {version} in {}", installed.path.display()))
@@ -104,6 +115,10 @@ fn compare(app: &App, args: &SyncArgs, location: &Location, item: &Item, entry: 
     if listed != here {
         let show = |reference: Option<String>| reference.unwrap_or_else(|| "new versions".into());
         let reason = format!("it follows {}, but the list says {}", show(here), show(listed));
+        return Err(Error::Conflict { name: entry.name.clone(), reason });
+    }
+    if item.signer.is_some() && item.signer != entry.signer {
+        let reason = "the list wants it signed by someone else; remove it and sync again".to_owned();
         return Err(Error::Conflict { name: entry.name.clone(), reason });
     }
     let made = install::link(location, &entry.name, &agents_of(item)?, &app.paths.state, args.dry_run)?;

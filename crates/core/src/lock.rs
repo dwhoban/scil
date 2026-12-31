@@ -1,12 +1,16 @@
 //! `.agents/skills.lock.json`: what is installed, and exactly where it came from.
 
-use std::path::{Component, Path};
+use std::{
+    collections::BTreeMap,
+    path::{Component, Path},
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
     Error, Result,
+    cosign::Signer,
     store::files::{read_optional, write_atomic},
 };
 
@@ -54,6 +58,17 @@ pub struct Previous {
     pub commit: String,
     pub path: String,
     pub content_hash: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub own_copies: BTreeMap<String, OwnCopy>,
+}
+
+/// A copy of a skill that its author made for one agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnCopy {
+    /// Its directory in the repository.
+    pub path: String,
+    pub content_hash: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -82,6 +97,15 @@ pub struct LockEntry {
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous: Option<Previous>,
+    /// Who has to have signed every version of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer: Option<Signer>,
+    /// Agents get the copy that was written for them, where there is one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub per_agent: bool,
+    /// Those copies, by agent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub own_copies: BTreeMap<String, OwnCopy>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
@@ -110,6 +134,11 @@ impl LockFile {
         // Lock files arrive with cloned projects, and names become paths that scil replaces and deletes.
         if let Some(entry) = lock.entries.iter().find(|e| !is_file_name(&e.name)) {
             return Err(bad(format!("{:?} is not a usable name", entry.name)));
+        }
+        let earlier = lock.entries.iter().filter_map(|e| e.previous.as_ref()).flat_map(|p| p.own_copies.keys());
+        let agents = lock.entries.iter().flat_map(|e| e.own_copies.keys()).chain(earlier);
+        if let Some(agent) = agents.into_iter().find(|agent| !is_file_name(agent)) {
+            return Err(bad(format!("{agent:?} is not a usable agent")));
         }
         Ok(lock)
     }

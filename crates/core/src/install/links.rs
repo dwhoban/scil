@@ -14,14 +14,28 @@ pub(super) struct Link {
     pub path: PathBuf,
     to: PathBuf,
     pub exists: bool,
+    /// What the link says now, if it leads to another copy of the same skill.
+    old: Option<PathBuf>,
 }
 
-/// The links `agents` need for one skill. Fails if something else is in the way.
-pub(super) fn plan(location: &Location, name: &str, agents: &[&Agent]) -> Result<Vec<Link>> {
+/// A link that was made, and what was there before.
+pub(super) struct Made {
+    pub path: PathBuf,
+    old: Option<PathBuf>,
+}
+
+/// Where the copy of a skill is that only one agent gets.
+pub(super) fn own_copy(location: &Location, name: &str, agent: &str) -> PathBuf {
+    location.root.join(".agents/skills-for").join(agent).join(name)
+}
+
+/// The links `agents` need for one skill. The agents in `own` have their own copies. Fails if
+/// something else is in the way.
+pub(super) fn plan(location: &Location, name: &str, own: &[String], agents: &[&Agent]) -> Result<Vec<Link>> {
     let mut links: Vec<Link> = Vec::new();
     for agent in agents {
-        let Some(link) = find(location, name, agent)? else { continue };
-        if !link.exists && link.path.symlink_metadata().is_ok() {
+        let Some(link) = find(location, name, own, agent)? else { continue };
+        if !link.exists && link.old.is_none() && link.path.symlink_metadata().is_ok() {
             return Err(Error::NotOurs(link.path));
         }
         // Some agents share a directory.
@@ -33,40 +47,53 @@ pub(super) fn plan(location: &Location, name: &str, agents: &[&Agent]) -> Result
 }
 
 /// The link one agent needs, or `None` if it already sees the real copy.
-fn find(location: &Location, name: &str, agent: &Agent) -> Result<Option<Link>> {
+fn find(location: &Location, name: &str, own: &[String], agent: &Agent) -> Result<Option<Link>> {
     let Some(dir) = agent.link_dir(location)? else { return Ok(None) };
     let (real_dir, real_skills) = (real_path(&dir), real_path(&location.skills_dir()));
     // The whole directory may already be linked to `.agents/skills`.
     if real_dir == real_skills {
         return Ok(None);
     }
-    let to = real_skills.join(name);
+    let (shared, own_copy) = (real_skills.join(name), real_path(&own_copy(location, name, &agent.id)));
+    let (to, other) = if own.contains(&agent.id) { (own_copy, shared) } else { (shared, own_copy) };
     let path = dir.join(name);
     let exists = leads_to(&dir, &path, &to);
-    Ok(Some(Link { path, to, exists }))
+    let old = if leads_to(&dir, &path, &other) { fs::read_link(&path).ok() } else { None };
+    Ok(Some(Link { path, to, exists, old }))
 }
 
 /// Every link that `agents` should have for one skill, whatever is there now.
-pub(super) fn all<'a>(location: &Location, name: &str, agents: &[&'a Agent]) -> Vec<(&'a Agent, Link)> {
-    agents.iter().filter_map(|agent| Some((*agent, find(location, name, agent).ok()??))).collect()
+pub(super) fn all<'a>(location: &Location, name: &str, own: &[String], agents: &[&'a Agent]) -> Vec<(&'a Agent, Link)> {
+    agents.iter().filter_map(|agent| Some((*agent, find(location, name, own, agent).ok()??))).collect()
 }
 
-/// Creates the links that are missing. If one fails, none are left behind.
-pub(super) fn create(links: &[Link]) -> Result<Vec<PathBuf>> {
+/// Creates the links that are missing. If one fails, everything is as it was.
+pub(super) fn create(links: &[Link]) -> Result<Vec<Made>> {
     let mut made = Vec::new();
     for link in links.iter().filter(|link| !link.exists) {
-        if let Err(error) = create_one(link) {
+        let result = match &link.old {
+            Some(_) => delete(&link.path).map_err(Error::io(&link.path)),
+            None => Ok(()),
+        };
+        if result.is_ok() {
+            made.push(Made { path: link.path.clone(), old: link.old.clone() });
+        }
+        if let Err(error) = result.and_then(|()| create_one(link)) {
             undo(&made);
             return Err(error);
         }
-        made.push(link.path.clone());
     }
     Ok(made)
 }
 
-pub(super) fn undo(made: &[PathBuf]) {
-    for path in made {
-        let _ = delete(path);
+pub(super) fn undo(made: &[Made]) {
+    for link in made {
+        if link.path.is_symlink() {
+            let _ = delete(&link.path);
+        }
+        if let Some(old) = &link.old {
+            let _ = symlink(old, &link.path);
+        }
     }
 }
 
@@ -98,9 +125,9 @@ pub(super) fn leads_to(dir: &Path, path: &Path, folder: &Path) -> bool {
 }
 
 /// Deletes the links that lead to a skill, and nothing else. Agents without a place in this scope have none.
-pub(super) fn remove(location: &Location, name: &str, agents: &[&Agent]) -> Result<()> {
+pub(super) fn remove(location: &Location, name: &str, own: &[String], agents: &[&Agent]) -> Result<()> {
     for agent in agents {
-        if let Ok(Some(link)) = find(location, name, agent)
+        if let Ok(Some(link)) = find(location, name, own, agent)
             && link.exists
         {
             delete(&link.path).map_err(Error::io(&link.path))?;

@@ -9,7 +9,7 @@ use crate::{
     install::{self, State, agents},
     lock::{LockEntry, LockFile},
     scope::Location,
-    source::Repo,
+    source::{Kind, Repo},
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,7 +77,11 @@ fn check_skill(location: &Location, entry: &LockEntry, problems: &mut Vec<Proble
         State::Broken => {
             add(
                 install::broken_link(location, entry).to_string(),
-                format!("bring the folder back, or scil remove {name}"),
+                if entry.source.kind == Kind::Plugin.as_str() {
+                    format!("scil install {name}")
+                } else {
+                    format!("bring the folder back, or scil remove {name}")
+                },
             );
         }
     }

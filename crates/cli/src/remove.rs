@@ -5,6 +5,7 @@ use clap::Args;
 use scil_core::{
     install, library,
     scope::{Location, Scope},
+    source::Kind,
 };
 use serde::Serialize;
 
@@ -58,6 +59,10 @@ pub fn run(app: &App, args: &RemoveArgs) -> Result<ExitCode> {
         entries.retain(|entry| picked.iter().any(|skill| skill.name == entry.name));
     }
 
+    let mut plugins: Vec<_> = entries.iter().filter(|e| e.source.kind == Kind::Plugin.as_str()).collect();
+    plugins.dedup_by_key(|entry| &entry.source.id);
+    let plugins: Vec<_> = plugins.into_iter().map(|entry| entry.source.id.clone()).collect();
+
     let progress = output::bar(app, "Removing", Some(entries.len() as u64));
     let outcomes: Vec<_> = entries
         .into_iter()
@@ -82,6 +87,10 @@ pub fn run(app: &App, args: &RemoveArgs) -> Result<ExitCode> {
         output::json(&report);
     } else {
         print(&report, &location);
+    }
+    for id in plugins {
+        // It has more than skills in it, and may have been there first.
+        eprintln!("note: Claude Code still has the plugin; `claude plugin uninstall {id}` removes it");
     }
     Ok(code)
 }

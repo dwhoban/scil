@@ -6,10 +6,11 @@ use futures::future::join_all;
 use serde::Serialize;
 
 use crate::{
-    Download, Engine, Result, Snapshot,
+    Download, Engine, Result, Snapshot, cosign,
     index::Skill,
     install::{self, Action, Options},
     lock::{LockEntry, Policy},
+    plugins,
     scope::Location,
     source::{Kind, Repo},
     text,
@@ -105,7 +106,7 @@ pub async fn update(
     let mut sources: BTreeMap<(String, Option<String>), Vec<LockEntry>> = BTreeMap::new();
     for entry in present {
         // A link always shows what is in its folder.
-        if entry.linked {
+        if entry.linked && entry.source.kind != Kind::Plugin.as_str() {
             outcomes.push(match install::state(location, &entry) {
                 Ok(install::State::Broken) => Outcome::failed(&entry, install::broken_link(location, &entry)),
                 Err(error) => Outcome::failed(&entry, error),
@@ -114,16 +115,23 @@ pub async fn update(
             continue;
         }
         let pinned = (entry.policy == Policy::Pin).then(|| entry.reference.clone());
-        // GitHub and GitLab ignore case in names, but folders may not.
-        let local = entry.source.kind == Kind::Local.as_str();
-        let id = if local { entry.source.id.clone() } else { entry.source.id.to_lowercase() };
+        // GitHub and GitLab ignore case in names, but others may not.
+        let ignores_case = [Kind::GitHub, Kind::GitLab].iter().any(|kind| kind.as_str() == entry.source.kind);
+        let id = if ignores_case { entry.source.id.to_lowercase() } else { entry.source.id.clone() };
         sources.entry((id, pinned)).or_default().push(entry);
     }
 
     let (checked, total) = (Cell::new(0), sources.len());
     on(Progress::Checking { done: 0, total });
     let snapshots = join_all(sources.values().map(async |entries| {
-        let snapshot = open(engine, location, &entries[0]).await;
+        let snapshot = async {
+            let repo = Repo::of(&entries[0], location)?;
+            if repo.kind == Kind::Plugin && !dry_run {
+                plugins::update(&repo, location).await?;
+            }
+            open(engine, location, &entries[0]).await
+        };
+        let snapshot = snapshot.await;
         checked.set(checked.get() + 1);
         on(Progress::Checking { done: checked.get(), total });
         snapshot
@@ -138,6 +146,14 @@ pub async fn update(
                 warnings.extend(snapshot.stale.iter().map(|stale| format!("{}: {stale}", snapshot.repo)));
                 let mut found = Vec::new();
                 for entry in entries {
+                    // A tag may lead to something new that the same person did not sign.
+                    if let Some(signer) = entry.signer.as_ref().filter(|_| entry.commit != snapshot.tree.commit)
+                        && let Err(error) =
+                            cosign::verify(&snapshot.repo, &snapshot.tree.commit, signer, location).await
+                    {
+                        outcomes.push(Outcome::failed(entry, error));
+                        continue;
+                    }
                     match locate(snapshot, entry) {
                         Some(skill) => found.push((entry, skill)),
                         None => {
@@ -158,7 +174,19 @@ pub async fn update(
     let on_download = |download| on(Progress::Downloading(download));
     let packages = join_all(ready.iter().map(async |(snapshot, found)| {
         let skills: Vec<_> = found.iter().map(|(_, skill)| *skill).collect();
-        engine.packages(snapshot, &skills, true, &on_download).await
+        // Plugins are always links.
+        let copy = snapshot.repo.kind != Kind::Plugin;
+        let mut packages = engine.packages(snapshot, &skills, copy, &on_download).await;
+        for ((entry, skill), package) in found.iter().zip(&mut packages) {
+            if let Ok(ready) = package {
+                let options = Options { name: Some(&entry.name), ..Options::new(state_dir) };
+                let added = engine.add_own_copies(snapshot, skill, ready, location, &options, &on_download).await;
+                if let Err(error) = added {
+                    *package = Err(error);
+                }
+            }
+        }
+        packages
     }));
     let packages = packages.await;
 
@@ -170,7 +198,8 @@ pub async fn update(
             tokio::task::yield_now().await;
             let result = package.and_then(|package| {
                 let updated = {
-                    let options = Options { dry_run, force, name: Some(&entry.name), ..Options::new(state_dir) };
+                    let (name, signer) = (Some(entry.name.as_str()), entry.signer.as_ref());
+                    let options = Options { dry_run, force, name, signer, ..Options::new(state_dir) };
                     install::update(location, snapshot, skill, &package, &options)?
                 };
                 Ok((updated.action, package.warnings))

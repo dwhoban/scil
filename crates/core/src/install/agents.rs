@@ -42,6 +42,11 @@ impl Agent {
         Ok(())
     }
 
+    /// Where it looks for skills in a project.
+    pub fn project_dir(&self) -> &str {
+        &self.project
+    }
+
     /// Where skills must be linked for this agent to see them, or `None` if it needs no links.
     pub fn link_dir(&self, location: &Location) -> Result<Option<PathBuf>> {
         let dir = match location.scope {

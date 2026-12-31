@@ -87,7 +87,16 @@ async fn perform(engine: &Engine, paths: &Paths, job: Job, progress: UnboundedSe
         }
         Job::Install { snapshot, skills, location, agents } => {
             let skills: Vec<_> = skills.iter().collect();
-            let packages = engine.packages(&snapshot, &skills, false, &on_download).await;
+            let options = install::Options { agents: &agents, ..install::Options::new(&paths.state) };
+            let mut packages = engine.packages(&snapshot, &skills, false, &on_download).await;
+            for (skill, package) in skills.iter().zip(&mut packages) {
+                if let Ok(ready) = package {
+                    let add = engine.add_own_copies(&snapshot, skill, ready, &location, &options, &on_download);
+                    if let Err(error) = add.await {
+                        *package = Err(error);
+                    }
+                }
+            }
             let mut changes = Changes::default();
             for (done, (skill, package)) in skills.iter().zip(packages).enumerate() {
                 show("Installing", done, Some(skills.len()));
@@ -95,10 +104,7 @@ async fn perform(engine: &Engine, paths: &Paths, job: Job, progress: UnboundedSe
                 tokio::task::yield_now().await;
                 let result = package.and_then(|mut package| {
                     changes.warnings.append(&mut package.warnings);
-                    {
-                        let options = install::Options { agents: &agents, ..install::Options::new(&paths.state) };
-                        install::install(&location, &snapshot, skill, &package, &options)
-                    }
+                    install::install(&location, &snapshot, skill, &package, &options)
                 });
                 record(&mut changes, result.map(|_| ()));
             }

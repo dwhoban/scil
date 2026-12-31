@@ -2,10 +2,7 @@ use std::process::ExitCode;
 
 use anyhow::{Result, bail};
 use clap::Args;
-use scil_core::{
-    lint::{self, Severity},
-    source::SourceSpec,
-};
+use scil_core::lint::{self, Severity};
 use serde_json::json;
 
 use crate::{App, output};
@@ -19,11 +16,10 @@ pub struct LintArgs {
 
 pub fn run(app: &App, args: &LintArgs) -> Result<ExitCode> {
     let path = args.folder.strip_suffix("SKILL.md").unwrap_or(&args.folder);
-    let explicit = path.starts_with(['.', '/', '~']);
-    let spec: SourceSpec = if explicit { path.parse()? } else { format!("./{path}").parse()? };
-    let (count, findings) = lint::check(&spec.repo)?;
+    let folder = output::folder(path)?;
+    let (count, findings) = lint::check(&folder)?;
     if count == 0 {
-        bail!("there are no skills in {}", spec.repo);
+        bail!("there are no skills in {folder}");
     }
     let errors = findings.iter().filter(|finding| finding.severity == Severity::Error).count();
     if app.json {

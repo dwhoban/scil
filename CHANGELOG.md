@@ -5,6 +5,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-31
+
+### Added
+
+- Any other git repository, by its `https://` or SSH address, with your own keys and credential
+  helpers. This needs the `git` command, and fetches only the files that skills need.
+- Container registries: `package` publishes a folder of skills to one, and `add oci://...` installs
+  from it. Private ones use the login that `docker login` stored.
+- Signatures, with the `cosign` command: `package --sign-key` or `--sign-keyless`, and
+  `add --verify-key` or `--verify-identity`. Later updates have to be signed by the same signer.
+- Claude Code plugins: `add plugin@marketplace#skill` has Claude Code install the plugin, and links
+  its skills for your other agents.
+- `add --per-agent` gives each agent the copy of a skill that was written for it. See
+  [Copies per agent](docs/copies-per-agent.md).
+
+### Changed
+
+- An `https://` address on an unknown host is now read with `git` instead of refused. scil still sends
+  no token there.
+- Earlier versions of scil can read lock files with the new sources, but not install or update them.
+
 ## [0.4.0] - 2026-12-31
 
 ### Added

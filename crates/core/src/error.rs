@@ -8,6 +8,18 @@ pub enum Error {
     InvalidSource { input: String, reason: String },
     #[error("{repo} was not found. If it is private, set {token_env}")]
     RepoNotFound { repo: String, token_env: String },
+    #[error("{repo} was not found. {fix}")]
+    NoAccess { repo: String, fix: String },
+    #[error("{repo}: {reason}")]
+    Git { repo: String, reason: String },
+    #[error("the signature of {repo} could not be verified, so nothing was installed: {reason}")]
+    NotVerified { repo: String, reason: String },
+    #[error("{repo} was published but not signed: {reason}")]
+    NotSigned { repo: String, reason: String },
+    #[error("{folder} was not published: {reason}")]
+    CannotPublish { folder: String, reason: String },
+    #[error("plugin {id}: {reason}")]
+    Plugin { id: String, reason: String },
     #[error("{} is not a folder", .0.display())]
     NoSuchFolder(PathBuf),
     #[error("{} holds too many files to look through. Name a folder inside it", .0.display())]
@@ -78,7 +90,7 @@ impl Error {
 
     /// The remote could not answer right now, so cached data is still the best available.
     pub(crate) fn is_transient(&self) -> bool {
-        matches!(self, Self::RateLimited { .. } | Self::Network(_))
+        matches!(self, Self::RateLimited { .. } | Self::Network(_) | Self::Git { .. })
             || matches!(self, Self::Status { status, .. } if *status >= 500)
     }
 }

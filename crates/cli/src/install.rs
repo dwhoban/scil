@@ -7,8 +7,9 @@ use scil_core::{
     Error, Result as CoreResult,
     install::{self, Action, Package, State},
     lock::LockEntry,
+    plugins,
     scope::Scope,
-    source::Repo,
+    source::{Kind, Repo},
 };
 use serde::Serialize;
 
@@ -60,10 +61,12 @@ pub async fn run(app: &App, args: &InstallArgs) -> Result<ExitCode> {
         let mut sources: BTreeMap<(&str, &str), Vec<&LockEntry>> = BTreeMap::new();
         for entry in &entries {
             let state = install::state(&location, entry)?;
-            if entry.linked {
+            let is_plugin = entry.source.kind == Kind::Plugin.as_str();
+            if entry.linked && !is_plugin {
                 continue;
             }
-            if state == State::Missing || (state == State::Changed && args.force) {
+            let gone = state == State::Missing || (state == State::Broken && is_plugin);
+            if gone || (state == State::Changed && args.force) {
                 sources.entry((&entry.source.id, &entry.commit)).or_default().push(entry);
             }
         }
@@ -73,7 +76,20 @@ pub async fn run(app: &App, args: &InstallArgs) -> Result<ExitCode> {
             let first = entries[0];
             let repo = Repo::of(first, &location)?;
             let wanted: Vec<_> = entries.iter().map(|e| (e.name.as_str(), e.source.path.as_str())).collect();
-            app.engine.packages_at(&repo, &first.commit, &wanted, &on_download).await
+            if repo.kind == Kind::Plugin && !app.engine.is_offline() {
+                plugins::install(&repo, &location).await?;
+            }
+            let mut packages = app.engine.packages_at(&repo, &first.commit, &wanted, &on_download).await?;
+            for (entry, package) in entries.iter().zip(&mut packages) {
+                if let Ok(ready) = package {
+                    let own = &entry.own_copies;
+                    let add = app.engine.add_recorded_copies(&repo, &first.commit, &entry.name, own, ready);
+                    if let Err(error) = add.await {
+                        *package = Err(error);
+                    }
+                }
+            }
+            Ok::<_, Error>(packages)
         }));
         let downloads = downloads.await;
         progress.finish_and_clear();

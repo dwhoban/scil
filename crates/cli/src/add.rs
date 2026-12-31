@@ -3,14 +3,16 @@ use std::{path::PathBuf, process::ExitCode};
 use anyhow::{Result, bail};
 use clap::Args;
 use scil_core::{
-    Snapshot,
+    Result as CoreResult, Snapshot,
+    cosign::{self, Signer},
     index::{self, Skill},
     install::{
         self, Action, Options,
         agents::{self, Agent},
     },
+    plugins,
     scope::{Location, Scope},
-    source::SourceSpec,
+    source::{Kind, SourceSpec},
 };
 use serde::Serialize;
 
@@ -44,15 +46,58 @@ pub struct AddArgs {
     /// Copy skills from a folder, instead of linking to it so that edits show at once
     #[arg(long)]
     copy: bool,
+    /// Give each agent the copy in its own directory of the repository, such as .claude/skills, if
+    /// there is one. For agents that need links
+    #[arg(long)]
+    per_agent: bool,
+    #[command(flatten)]
+    verify: VerifyArgs,
     /// Show what would change without changing it
     #[arg(long)]
     dry_run: bool,
 }
 
+/// Who must have signed the skills. Only for ones from a registry.
+#[derive(Args, Default)]
+struct VerifyArgs {
+    /// Install only if the owner of this public key signed it. Updates are held to the same
+    #[arg(long, value_name = "KEY", conflicts_with_all = ["verify_identity", "verify_issuer"])]
+    verify_key: Option<String>,
+    /// Install only if this person or workflow signed it, such as an e-mail address
+    #[arg(long, value_name = "NAME", requires = "verify_issuer")]
+    verify_identity: Option<String>,
+    /// Who confirms that identity, such as https://token.actions.githubusercontent.com
+    #[arg(long, value_name = "URL", requires = "verify_identity")]
+    verify_issuer: Option<String>,
+}
+
+impl VerifyArgs {
+    fn signer(&self, location: &Location) -> CoreResult<Option<Signer>> {
+        if let Some(key) = &self.verify_key {
+            return Signer::key(key, location).map(Some);
+        }
+        let identity = self.verify_identity.clone().zip(self.verify_issuer.clone());
+        Ok(identity.map(|(identity, issuer)| Signer::Identity { identity, issuer }))
+    }
+}
+
 impl AddArgs {
     /// What `scil add` would do for some skills of one repository, without more options.
     pub fn new(source: SourceSpec, skills: Vec<String>, scope: ScopeArgs, agents: Vec<String>, dry_run: bool) -> Self {
-        Self { source, skills, all: false, rename: None, tags: vec![], scope, agents, yes: false, copy: false, dry_run }
+        Self {
+            source,
+            skills,
+            all: false,
+            rename: None,
+            tags: vec![],
+            scope,
+            agents,
+            yes: false,
+            copy: false,
+            per_agent: false,
+            verify: VerifyArgs::default(),
+            dry_run,
+        }
     }
 }
 
@@ -87,6 +132,16 @@ struct Outcome {
 
 pub async fn run(app: &App, args: &AddArgs) -> Result<ExitCode> {
     let named = args.agents.iter().map(|id| agents::find(id)).collect::<Result<Vec<&Agent>, _>>()?;
+    let plugin = args.source.repo.kind == Kind::Plugin;
+    let mut location = None;
+    if plugin {
+        // Claude Code has to install it before anyone can look inside.
+        let place = args.scope.target(app, args.yes)?;
+        if !args.dry_run && !app.engine.is_offline() && plugins::install(&args.source.repo, &place).await? {
+            eprintln!("note: Claude Code installed the plugin {}", args.source.repo);
+        }
+        location = Some(place);
+    }
     let snapshot = output::open(app, &args.source, &|_| {}).await?;
     let skills = choose(app, args, &snapshot)?;
     if let Some(name) = &args.rename {
@@ -98,30 +153,47 @@ pub async fn run(app: &App, args: &AddArgs) -> Result<ExitCode> {
         }
     }
     crate::tag::check(&args.tags)?;
-    let location = args.scope.target(app, args.yes)?;
+    let location = location.map_or_else(|| args.scope.target(app, args.yes), Ok)?;
     let agents = if named.is_empty() { default_agents(app, args, &location)? } else { named };
 
     if args.copy && !snapshot.repo.is_local() {
         bail!("--copy is for folders; skills from repositories are always copied");
+    }
+    if args.per_agent && (plugin || (snapshot.repo.is_local() && !args.copy)) {
+        bail!("--per-agent needs copies, so it does not work for plugins, or for folders without --copy");
+    }
+    let signer = args.verify.signer(&location)?;
+    if let Some(signer) = &signer {
+        cosign::verify(&snapshot.repo, &snapshot.tree.commit, signer, &location).await?;
     }
     let mut warnings = snapshot.warnings();
     if snapshot.repo.is_local() && location.scope == Scope::Project && !snapshot.repo.id(&location).starts_with('.') {
         let how = if args.copy { "update" } else { "use" };
         warnings.push(format!("{} is outside this project, so nobody else can {how} these skills", snapshot.repo));
     }
-    let mut outcomes = Vec::new();
-    let progress = output::bar(app, "Downloading", None);
-    let on_download = output::on_download(&progress);
-    let packages = app.engine.packages(&snapshot, &skills, args.copy, &on_download).await;
-    progress.finish_and_clear();
-
     let options = Options {
         agents: &agents,
         dry_run: args.dry_run,
         name: args.rename.as_deref(),
         tags: &args.tags,
+        signer: signer.as_ref(),
+        per_agent: args.per_agent,
         ..Options::new(&app.paths.state)
     };
+    let mut outcomes = Vec::new();
+    let progress = output::bar(app, "Downloading", None);
+    let on_download = output::on_download(&progress);
+    let mut packages = app.engine.packages(&snapshot, &skills, args.copy, &on_download).await;
+    for (skill, package) in skills.iter().zip(&mut packages) {
+        if let Ok(ready) = package {
+            let add = app.engine.add_own_copies(&snapshot, skill, ready, &location, &options, &on_download);
+            if let Err(error) = add.await {
+                *package = Err(error);
+            }
+        }
+    }
+    progress.finish_and_clear();
+
     let progress = output::bar(app, "Installing", Some(skills.len() as u64));
     for (skill, package) in skills.into_iter().zip(packages) {
         let result = package.and_then(|mut package| {
@@ -167,7 +239,8 @@ pub async fn run(app: &App, args: &AddArgs) -> Result<ExitCode> {
 fn default_agents(app: &App, args: &AddArgs, location: &Location) -> Result<Vec<&'static Agent>> {
     let mut chosen = vec![agents::find(agents::DEFAULT)?];
     if app.interactive() && !args.yes {
-        let needs_link = |agent: &&Agent| matches!(agent.link_dir(location), Ok(Some(_)));
+        let sees_it = |agent: &Agent| args.source.repo.kind == Kind::Plugin && agent.id == "claude-code";
+        let needs_link = |agent: &&Agent| matches!(agent.link_dir(location), Ok(Some(_))) && !sees_it(agent);
         let present = agents::all().iter().filter(|agent| agent.is_present(&app.paths.home));
         let present: Vec<_> = present.filter(needs_link).collect();
         if !present.is_empty() {
@@ -220,8 +293,8 @@ fn choose<'a>(app: &App, args: &AddArgs, snapshot: &'a Snapshot) -> Result<Vec<&
                 snapshot.reference
             ),
             [only] => *only,
-            _ if ask => prompt::copy(copies)?,
-            [first, ..] if args.yes && first.preferred => {
+            _ if ask && !args.per_agent => prompt::copy(copies)?,
+            [first, ..] if (args.yes || args.per_agent) && first.preferred => {
                 eprintln!("note: {selector} has {} copies; using the suggested one, {}", copies.len(), first.path);
                 *first
             }
