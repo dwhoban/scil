@@ -336,6 +336,20 @@ impl Engine {
         Ok(newest_version(&refs).map(|(tag, commit)| (tag.to_owned(), commit.to_owned())))
     }
 
+    /// Reads one file of a repository, such as a list of skills. `None` if there is no such file.
+    pub async fn file(&self, repo: &Repo, reference: Option<&str>, path: &str) -> Result<Option<Vec<u8>>> {
+        let (_, tree, _) = self.find(repo, reference.or(Some(HEAD))).await?;
+        let Some(entry) = tree.entries.iter().find(|entry| entry.path == path && entry.kind.is_file()) else {
+            return Ok(None);
+        };
+        let files = self.fetch(repo, &tree.commit, &[entry], &|_| {}).await?;
+        Ok(Some(files[&entry.sha].to_vec()))
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.offline
+    }
+
     /// Fails unless `reference` is a branch, tag or commit of `repo`.
     pub async fn check_reference(&self, repo: &Repo, reference: &str) -> Result<()> {
         if repo.is_local() || self.offline {

@@ -50,6 +50,12 @@ pub enum Error {
     NotInstalled(String),
     #[error("{} is not a valid lock file: {reason}", .path.display())]
     BadLock { path: PathBuf, reason: String },
+    #[error("{name} was left alone: {reason}")]
+    Conflict { name: String, reason: String },
+    #[error("the list of skills is not valid: {0}")]
+    BadBundle(String),
+    #[error("{0} has no skills.toml at its top level")]
+    NoBundle(String),
     #[error("{} is not valid: {reason}", .path.display())]
     BadConfig { path: PathBuf, reason: String },
     #[error("unknown agent `{name}`. Supported: {supported}")]

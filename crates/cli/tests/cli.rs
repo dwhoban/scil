@@ -988,3 +988,81 @@ async fn the_cache_can_be_emptied() {
     assert!(world.home().join(".cache/scil/other").exists());
     assert!(world.scil(&["completions", "zsh"]).stdout.contains("#compdef scil"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_works_on_this_machine_and_from_the_cache() {
+    let world = World::new().await;
+    let skills = json!([
+        {"name": "pdf", "source": "o/r/skills/pdf", "description": "Fill\nforms", "stars": 1200},
+        {"name": "word", "source": "o/r/skills/word", "description": "Not a pdf", "tags": ["office"], "curated": true},
+    ]);
+    let answer = ResponseTemplate::new(200).set_body_json(json!({"schema_version": 1, "skills": skills}));
+    world.get("/index.json", answer.insert_header("etag", "x")).await;
+    configure(&world, &format!("[catalogue]\nurl = \"{}/index.json\"", world.server.uri()));
+    let run = world.scil(&["search", "PDF"]);
+    assert!(run.stdout.starts_with("pdf  ★ 1.2k\n  o/r#skills/pdf\n  Fill forms\nword\n"), "{run:?}");
+    let requests = world.server.received_requests().await.unwrap();
+    assert!(requests.iter().all(|r| !r.url.as_str().to_lowercase().contains("pdf")), "the query stays here");
+
+    world.server.reset().await;
+    let report = world.scil(&["search", "--tag", "office", "--json"]).json();
+    assert_eq!((&report["total"], &report["skills"][0]["source"]), (&json!(1), &json!("o/r#skills/word")));
+    assert!(world.scil(&["search", "nothing"]).stderr.contains("no skills found"));
+    let run = world.scil(&["search", "pdf", "--install"]);
+    assert!(run.code == 1 && run.stderr.contains("needs a terminal"), "{run:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn new_skills_are_linked_and_pass_the_checks() {
+    let world = World::new().await;
+    configure(&world, "[[agent]]\nid = \"mine\"\nname = \"Mine\"\nproject = \".mine/prompts\"");
+    let run = world.scil(&["new", "my-skill", "--in", "skills", "-d", "Uses \"quotes\": often", "-a", "mine"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    assert!(world.project().join(".mine/prompts/my-skill/SKILL.md").exists(), "custom agents get links");
+    let entry = &world.lock(&world.project())["entries"][0];
+    assert_eq!((&entry["linked"], &entry["source"]["id"]), (&json!(true), &json!("./skills/my-skill")));
+    let run = world.scil(&["lint", "skills"]);
+    assert!(run.code == 0 && run.stdout.contains("checked 1 skill: no problems"), "{run:?}");
+    assert_eq!(world.scil(&["new", "my-skill", "--in", "skills"]).code, 1, "never overwrites");
+    assert_eq!(world.scil(&["new", "../x"]).code, 1);
+
+    write_skill(&world.project().join("skills/bad"), "---\nname: Bad\n---\n");
+    let run = world.scil(&["lint", "./skills"]);
+    assert!(run.code == 1 && run.stdout.contains("bad/SKILL.md: error: there is no description"), "{run:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_team_can_share_a_list_of_skills() {
+    let world = World::new().await;
+    world.publish(C1, &repo()).await;
+    world.scil(&["add", "o/r@main#a", "--as", "mine", "-a", "claude-code", "--tag", "team"]);
+    world.scil(&["add", "o/r#b"]);
+    let run = world.scil(&["bundle"]);
+    let list: &'static str = run.stdout.clone().leak();
+    assert!(list.contains("source = \"o/r@main#skills/a\"\nas = \"mine\"\nagents = [\"claude-code\"]"), "{run:?}");
+
+    let files = [
+        File("skills.toml", "100644", list),
+        File("skills/a/SKILL.md", "100644", A),
+        File("skills/b/SKILL.md", "100644", B),
+    ];
+    world.publish(C2, &files).await;
+    let dry = world.scil(&["sync", "o/r", "--global", "--dry-run"]);
+    assert!(dry.code == 0 && !world.home().join(".agents/skills").exists(), "{dry:?}");
+    let run = world.scil(&["sync", "o/r", "--global"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    let lock = world.lock(&world.home());
+    assert_eq!(names(&lock), ["b", "mine"]);
+    assert_eq!((&lock["entries"][1]["ref"], &lock["entries"][1]["tags"]), (&json!("main"), &json!(["team"])));
+    let run = world.scil(&["sync", "o/r", "--global"]);
+    assert!(run.code == 0 && run.stdout.contains("mine: already installed"), "{run:?}");
+    assert_eq!(world.lock(&world.home()), lock);
+
+    let file = world.project().join("list.toml");
+    fs::write(&file, "version = 1\n[[skill]]\nsource = \"o/r@v1#b\"\n").unwrap();
+    let run = world.scil(&["sync", "list.toml", "--global"]);
+    assert!(run.code == 1 && run.stderr.contains("but the list says v1") && run.stderr.contains("mine"), "{run:?}");
+    fs::write(&file, "version = 1\n[[skill]]\nsource = \"~/secret#b\"\n").unwrap();
+    assert_eq!(world.scil(&["sync", "list.toml"]).code, 1, "lists cannot name folders");
+}

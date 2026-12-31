@@ -6,7 +6,7 @@ use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyEventKind};
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
 use scil_core::{
-    Download, Engine, Error, Event as Opening, index, install,
+    Download, Engine, Error, Event as Opening, catalogue, index, install,
     scope::locations,
     store::Paths,
     update::{self, Progress as Updating},
@@ -134,6 +134,9 @@ async fn perform(engine: &Engine, paths: &Paths, job: Job, progress: UnboundedSe
                 record(&mut changes, versions::roll_back(engine, &location, entry, &options).await.map(|_| ()));
             }
             Message::RolledBack(changes)
+        }
+        Job::LoadCatalogue => {
+            Message::Catalogue(catalogue::load(&catalogue::url(), engine.cache().root(), engine.is_offline()).await)
         }
         Job::Compare { location, entry } => {
             let result = versions::compare(engine, &location, &entry, false).await;

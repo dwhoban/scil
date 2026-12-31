@@ -12,7 +12,7 @@ use crate::{
 };
 
 /// The directories the cache consists of.
-const AREAS: &[&str] = &["blobs", "index", "refs"];
+const AREAS: &[&str] = &["blobs", "index", "refs", "catalogue"];
 
 #[derive(Debug, Clone)]
 pub struct Cache {

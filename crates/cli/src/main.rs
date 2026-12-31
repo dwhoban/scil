@@ -1,13 +1,16 @@
 mod add;
 mod adopt;
 mod browse;
+mod bundle;
 mod cache;
 mod diff;
 mod doctor;
 mod info;
 mod install;
 mod link;
+mod lint;
 mod list;
+mod new;
 mod outdated;
 mod output;
 mod pin;
@@ -15,6 +18,8 @@ mod prompt;
 mod remove;
 mod rollback;
 mod scope;
+mod search;
+mod sync;
 mod tag;
 mod update;
 
@@ -60,7 +65,9 @@ struct GlobalArgs {
 enum Command {
     /// List the skills in a repository, grouped by plugin
     Browse(browse::BrowseArgs),
-    /// Install skills from a repository
+    /// Find skills by name or topic
+    Search(search::SearchArgs),
+    /// Install skills from a repository or folder
     Add(add::AddArgs),
     /// Install everything the lock file records, such as after cloning a project
     Install(install::InstallArgs),
@@ -94,6 +101,14 @@ enum Command {
     Adopt(adopt::AdoptArgs),
     /// Look for missing files, broken links and other trouble. Exits with 3 if there is any
     Doctor(doctor::DoctorArgs),
+    /// Start writing a skill, linked so that you can try it at once
+    New(new::NewArgs),
+    /// Check skills before you publish them
+    Lint(lint::LintArgs),
+    /// Write a list of the installed skills, to share as skills.toml
+    Bundle(bundle::BundleArgs),
+    /// Install what a skills.toml lists, from a file or a repository. Never removes anything
+    Sync(sync::SyncArgs),
     /// Show how much is cached, or delete it
     Cache(cache::CacheArgs),
     /// Print a script that completes commands in your shell
@@ -181,6 +196,11 @@ async fn main() -> ExitCode {
             Some(Command::Tag(args)) => tag::run(&app, args),
             Some(Command::Adopt(args)) => adopt::run(&app, args).await,
             Some(Command::Doctor(args)) => doctor::run(&app, args),
+            Some(Command::Search(args)) => search::run(&app, args).await,
+            Some(Command::New(args)) => new::run(&app, args).await,
+            Some(Command::Lint(args)) => lint::run(&app, args),
+            Some(Command::Bundle(args)) => bundle::run(&app, args),
+            Some(Command::Sync(args)) => sync::run(&app, args).await,
             Some(Command::Cache(args)) => cache::run(&app, args),
             Some(Command::Completions { .. }) => unreachable!("handled above"),
         },

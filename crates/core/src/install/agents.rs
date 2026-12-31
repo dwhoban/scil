@@ -6,14 +6,14 @@ use std::{
 use serde::Deserialize;
 
 use crate::{
-    Error, Result,
+    Error, Result, config,
     scope::{Location, SKILLS_DIR, Scope},
 };
 
 /// Used when no agent is named. It reads `.agents/skills`, as most agents do.
 pub const DEFAULT: &str = "opencode";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Agent {
     pub id: String,
@@ -22,9 +22,26 @@ pub struct Agent {
     global: Option<String>,
     home_env: Option<String>,
     detect: Option<String>,
+    /// From the user's settings, so they surely have it.
+    #[serde(skip)]
+    custom: bool,
 }
 
 impl Agent {
+    /// Whether an agent from the user's settings makes sense.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if crate::index::slug(&self.id).as_ref() != Some(&self.id) {
+            return Err(format!("the agent id {:?} may only have lowercase letters, digits and dashes", self.id));
+        }
+        for dir in self.global.iter().chain([&self.project]) {
+            let mut parts = Path::new(dir).components();
+            if dir.is_empty() || !parts.all(|part| matches!(part, std::path::Component::Normal(_))) {
+                return Err(format!("{dir:?} of agent {} must be relative to the project or home directory", self.id));
+            }
+        }
+        Ok(())
+    }
+
     /// Where skills must be linked for this agent to see them, or `None` if it needs no links.
     pub fn link_dir(&self, location: &Location) -> Result<Option<PathBuf>> {
         let dir = match location.scope {
@@ -44,7 +61,7 @@ impl Agent {
     /// Whether the user has this agent. Only known for agents that need links in some scope.
     pub fn is_present(&self, home: &Path) -> bool {
         let moved = self.home_env.as_ref().and_then(std::env::var_os).is_some_and(|path| Path::new(&path).is_dir());
-        moved || self.detect.as_ref().is_some_and(|path| home.join(path).exists())
+        moved || self.custom || self.detect.as_ref().is_some_and(|path| home.join(path).exists())
     }
 }
 
@@ -53,8 +70,15 @@ struct Table {
     agent: Vec<Agent>,
 }
 
-static AGENTS: LazyLock<Vec<Agent>> =
-    LazyLock::new(|| toml::from_str::<Table>(include_str!("agents.toml")).expect("agents.toml is valid").agent);
+static AGENTS: LazyLock<Vec<Agent>> = LazyLock::new(|| {
+    let mut agents = toml::from_str::<Table>(include_str!("agents.toml")).expect("agents.toml is valid").agent;
+    for agent in &config::get().agent {
+        agents.retain(|known| known.id != agent.id);
+        agents.push(Agent { custom: true, ..agent.clone() });
+    }
+    agents.sort_by(|a, b| a.id.cmp(&b.id));
+    agents
+});
 
 pub fn all() -> &'static [Agent] {
     &AGENTS

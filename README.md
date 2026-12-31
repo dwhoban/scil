@@ -11,6 +11,7 @@ scil add cloudposse/atmos#atmos-terraform       # install one
 scil add owner/repo@v1.2.0#skills/name --global # a tag, an exact path, for all projects
 scil add gitlab.com/group/sub/repo#name         # from GitLab
 scil add ./skills#name                          # link to a folder; edits show at once
+scil search terraform                           # find skills in a catalogue
 scil list                                       # what is installed, here and globally
 scil install                                    # restore everything in the lock file
 scil update                                     # bring installed skills up to date
@@ -49,6 +50,8 @@ scil remove cloudposse/atmos                    # remove everything from one rep
 | `link -a AGENT`, `unlink -a AGENT` | Add or remove one agent for installed skills |
 | `tag SKILL --add NAME` | Label skills. `tag:NAME` then works wherever a skill does, as in `scil update tag:team` |
 | `info SKILL` | Everything about one installed skill |
+| `new NAME`, `lint [FOLDER]` | Start writing a skill, linked at once; check it before you publish it |
+| `bundle`, `sync SOURCE` | Write a `skills.toml`; install what one lists, from a file or `owner/repo` |
 | `doctor` | Find missing files, broken links and other trouble, and how to fix it |
 | `adopt [--from SOURCE]` | Take charge of skills installed by hand or by `npx skills`, if their files match the source |
 | `cache [clean]` | Show or delete downloads |
@@ -61,6 +64,46 @@ scil remove cloudposse/atmos                    # remove everything from one rep
 `scil` on its own shows your project and global skills beside a preview of each one. Press `o` to
 open a repository, `space` to select skills or whole groups, `i` to install, `u` to check for
 updates, `d` to see what changed, `b` to roll back, `p` to pin, `x` to remove, `/` to filter and `?` for every key. It asks before changing anything.
+
+## Searching
+
+`scil search` downloads a catalogue once a day and searches it on your machine. By default that is the
+[satchel registry](https://github.com/richardcase/satchel-registry), a separate project; nobody has
+checked the skills in it for you. Use your own by serving a file in
+[the same format](https://github.com/richardcase/satchel/blob/main/docs/registry-api.md):
+
+```toml
+[catalogue]
+url = "https://skills.example.com/index.json"
+```
+
+## Sharing with a team
+
+Commit `.agents/skills.lock.json` and everyone can `scil install` the same files. To share a list
+across projects, put `scil bundle > skills.toml` in a repository and run `scil sync owner/repo`. It adds
+what is missing and reports what differs, but never removes or changes skills.
+
+```toml
+version = 1
+
+[[skill]]
+source = "owner/repo@v1.2.0#skills/name"   # leave out @v1.2.0 to follow new versions
+as = "other-name"                          # these three are optional
+agents = ["claude-code"]
+tags = ["team"]
+```
+
+## Other agents
+
+scil knows over 70 agents. Add another, or correct one, in `~/.config/scil/config.toml`:
+
+```toml
+[[agent]]
+id = "my-agent"
+name = "My Agent"
+project = ".my-agent/skills"          # relative to the project
+global = ".config/my-agent/skills"    # relative to your home directory; optional
+```
 
 ## GitLab
 
@@ -83,6 +126,7 @@ scil refuses servers that are not listed, and sends each token only to its own s
 | `GITHUB_TOKEN`, `GH_TOKEN` | Private repositories, and more than 60 API requests an hour |
 | `GITLAB_TOKEN` | Private projects on gitlab.com, and a higher rate limit |
 | `SCIL_CONFIG` | Default: `$XDG_CONFIG_HOME/scil/config.toml`, or `~/.config/scil/config.toml` |
+| `SCIL_CATALOGUE_URL` | The catalogue to search |
 | `SCIL_SCOPE` | `project` or `global` |
 | `SCIL_AGENT` | Agents to install for, separated by commas |
 | `SCIL_OFFLINE` | Use only the cache |

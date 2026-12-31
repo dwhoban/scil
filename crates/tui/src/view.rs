@@ -21,7 +21,8 @@ const HELP: &[(&str, &str)] = &[
     ("/", "filter; enter keeps it, esc clears it"),
     ("tab  1 2 3", "switch between project, global and repository"),
     ("shift ↑ ↓  J K", "scroll the preview (ctrl-d and ctrl-u for more)"),
-    ("o", "open a repository"),
+    ("s", "search for skills by name or topic"),
+    ("o", "open a repository or folder"),
     ("i", "install the selected skills"),
     ("u", "check for updates, for the selected skills or all"),
     ("d", "show what an update would change in one skill"),
@@ -84,7 +85,7 @@ fn draw_tabs(app: &App, frame: &mut Frame<'_>, area: Rect) {
 fn draw_tree(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     let filtering = app.filtering;
     let empty = match app.tab {
-        Tab::Place(_) => "No skills are installed here. Press o to open a repository.",
+        Tab::Place(_) => "No skills are installed here. Press s to search, or o to open a repository.",
         Tab::Repository => "This repository has no skills.",
     };
     let Some(tree) = app.tree_mut() else { return };
@@ -186,6 +187,7 @@ fn draw_keys(app: &App, frame: &mut Frame<'_>, area: Rect) {
             ("/", "filter"),
             ("u", "update"),
             ("x", "remove"),
+            ("s", "search"),
             ("o", "open"),
             ("?", "keys"),
             ("q", "quit"),
@@ -244,6 +246,26 @@ fn draw_popup(app: &App, popup: &Popup, frame: &mut Frame<'_>) {
                 text.extend(["".into(), Line::from(clean(error).red())]);
             }
             "Open a repository".to_owned()
+        }
+        Popup::Search { input, found, at } => {
+            keys = &[("enter", "open"), ("↑↓", "choose"), ("esc", "cancel")];
+            text.push_line(Line::from(vec!["Search: ".into(), clean(input).bold(), "▏".fg(ACCENT)]));
+            text.push_line("");
+            for (n, listing) in found.iter().map(|n| &app.catalogue[*n]).enumerate() {
+                let label = format!("{}  {}", listing.name, listing.source);
+                text.push_line(option(n == *at, "", &label.chars().take(80).collect::<String>()));
+            }
+            match found.get(*at).map(|n| &app.catalogue[*n]) {
+                Some(listing) => {
+                    let words = clean(&listing.description).split_whitespace().collect::<Vec<_>>().join(" ");
+                    text.extend(["".into(), Line::from(words.chars().take(240).collect::<String>()).dim()]);
+                }
+                None => text.push_line("No skill matches.".dim()),
+            }
+            if let Status::Bad(error) = &app.status {
+                text.extend(["".into(), Line::from(clean(error).red())]);
+            }
+            "Search. Nobody has checked these skills for you".to_owned()
         }
         Popup::Install { skills, place, agents, at } => {
             keys = &[("enter", "install"), ("space", "choose"), ("esc", "cancel")];

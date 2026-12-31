@@ -4,13 +4,13 @@ use anyhow::{Result, bail};
 use clap::{Args, ValueEnum};
 use scil_core::{
     lock::{LockEntry, LockFile},
-    scope::{Location, Scope, locations},
+    scope::{Location, Scope, default_scope, locations},
     source::SourceSpec,
 };
 
 use crate::{App, prompt};
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 pub struct ScopeArgs {
     /// This project's skills, or the ones for all projects
     #[arg(short, long, env = "SCIL_SCOPE")]
@@ -47,6 +47,23 @@ impl ScopeArgs {
             None if project.root == global.root => vec![global],
             None => vec![project, global],
         })
+    }
+
+    /// Where to install new skills: the named scope, or the one the user picks.
+    pub fn target(&self, app: &App, yes: bool) -> Result<Location> {
+        let (project, global) = locations(&app.paths.home)?;
+        let default = default_scope(&project, &global);
+        let scope = match self.named() {
+            Some(scope) => scope,
+            None if app.interactive() && !yes => {
+                return prompt::scope("Install for this project or globally?", project, global, default);
+            }
+            None => default,
+        };
+        if scope == Scope::Project && project.root == global.root {
+            bail!("your home directory is the global scope; use --global");
+        }
+        Ok(if scope == Scope::Project { project } else { global })
     }
 
     /// Finds the one installed skill called `name`. The project wins.

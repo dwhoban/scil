@@ -15,6 +15,7 @@ use ratatui::{
 };
 use scil_core::{
     Result, Snapshot,
+    catalogue::{self, Listing, Query},
     index::{Index, SKILL_FILE, Skill, frontmatter},
     install::{
         self, State,
@@ -41,6 +42,7 @@ pub enum Job {
     Pin { location: Location, entries: Vec<LockEntry>, pin: bool },
     RollBack { location: Location, entries: Vec<LockEntry> },
     Compare { location: Location, entry: Box<LockEntry> },
+    LoadCatalogue,
 }
 
 /// How a change to several skills went.
@@ -62,6 +64,7 @@ pub enum Message {
     Unpinned(Changes),
     RolledBack(Changes),
     Compared { name: String, result: Result<(String, String)> },
+    Catalogue(Result<(Vec<Listing>, Option<String>)>),
     Checked { location: Location, entries: Vec<LockEntry>, report: update::Report },
     Updated(update::Report),
 }
@@ -110,6 +113,7 @@ pub enum Popup {
     Help,
     Message { title: String, lines: Vec<String> },
     Open { input: String, known: Vec<String>, at: Option<usize> },
+    Search { input: String, found: Vec<usize>, at: usize },
     Install { skills: Vec<Skill>, place: usize, agents: Vec<(&'static Agent, bool)>, at: usize },
     Remove { place: usize, names: Vec<String>, changed: usize, force: bool },
     Update { location: Location, entries: Vec<LockEntry>, lines: Vec<String> },
@@ -132,6 +136,10 @@ pub struct App {
     pub tab: Tab,
     pub popup: Option<Popup>,
     pub filtering: bool,
+    /// What can be searched, once it has been loaded.
+    pub catalogue: Vec<Listing>,
+    /// The skill to show once its repository is open.
+    looking_for: Option<String>,
     pub preview: Preview,
     pub status: Status,
     /// What is running, if anything. Only one thing at a time may change skills.
@@ -153,6 +161,8 @@ impl App {
             tab: Tab::Place(default_place),
             popup: None,
             filtering: false,
+            catalogue: Vec::new(),
+            looking_for: None,
             preview: Preview::default(),
             status: Status::Quiet,
             busy: None,
@@ -292,6 +302,7 @@ impl App {
             KeyCode::Char('?') => self.popup = Some(Popup::Help),
             KeyCode::Char('/') => self.filtering = true,
             KeyCode::Char('o') => self.ask_for_repository(),
+            KeyCode::Char('s') => self.search(),
             KeyCode::Char('J') => self.scroll(3),
             KeyCode::Char('K') => self.scroll(-3),
             KeyCode::Down if shift => self.scroll(3),
@@ -389,6 +400,31 @@ impl App {
                 input.push(c);
             }
 
+            (Popup::Search { found, at, .. }, KeyCode::Enter) => {
+                let Some(listing) = found.get(*at).map(|n| &self.catalogue[*n]) else {
+                    self.popup = Some(popup);
+                    return;
+                };
+                let name = listing.name.clone();
+                match listing.source.parse::<SourceSpec>() {
+                    Ok(source) => {
+                        self.looking_for = Some(name);
+                        return self.open(source);
+                    }
+                    Err(error) => self.status = Status::Bad(error.to_string()),
+                }
+            }
+            (Popup::Search { found, at, .. }, KeyCode::Down) => *at = (*at + 1).min(found.len().saturating_sub(1)),
+            (Popup::Search { at, .. }, KeyCode::Up) => *at = at.saturating_sub(1),
+            (Popup::Search { input, found, at }, KeyCode::Backspace | KeyCode::Char(_)) => {
+                match code {
+                    KeyCode::Char(c) => input.push(c),
+                    _ => drop(input.pop()),
+                }
+                *found = self.matches(input);
+                *at = 0;
+            }
+
             (Popup::Install { .. }, KeyCode::Enter) => return self.install(popup),
             (Popup::Install { agents, at, .. }, KeyCode::Down) => {
                 *at = (*at + 1).min(self.places.len() + agents.len() - 1);
@@ -454,6 +490,24 @@ impl App {
         known.sort();
         known.dedup();
         self.popup = Some(Popup::Open { input: String::new(), known, at: None });
+    }
+
+    fn search(&mut self) {
+        if self.is_busy() {
+            return;
+        }
+        if self.catalogue.is_empty() {
+            return self.start("Loading the catalogue", Job::LoadCatalogue);
+        }
+        let found = self.matches("");
+        self.popup = Some(Popup::Search { input: String::new(), found, at: 0 });
+    }
+
+    /// The best matches, as positions in the catalogue.
+    fn matches(&self, text: &str) -> Vec<usize> {
+        let query = Query { text: text.to_owned(), ..Query::default() };
+        let found = catalogue::search(&self.catalogue, &query).into_iter().take(12);
+        found.filter_map(|listing| self.catalogue.iter().position(|other| std::ptr::eq(other, listing))).collect()
     }
 
     fn open(&mut self, source: SourceSpec) {
@@ -615,7 +669,19 @@ impl App {
         }
         match message {
             Message::Opened(Ok(snapshot)) => self.show_repository(snapshot),
-            Message::Opened(Err(error)) => self.status = Status::Bad(error.to_string()),
+            Message::Opened(Err(error)) => {
+                self.looking_for = None;
+                self.status = Status::Bad(error.to_string());
+            }
+            Message::Catalogue(Err(error)) => self.status = Status::Bad(error.to_string()),
+            Message::Catalogue(Ok((listings, warning))) => {
+                if listings.is_empty() {
+                    return self.hint("The catalogue is empty.");
+                }
+                self.catalogue = listings;
+                self.search();
+                self.status = warning.map_or(Status::Quiet, Status::Hint);
+            }
             Message::Installed(changes) => self.finish("installed", changes),
             Message::Removed(changes) => self.finish("removed", changes),
             Message::Pinned(changes) => self.finish("pinned", changes),
@@ -644,6 +710,9 @@ impl App {
         self.tab = Tab::Repository;
         self.filtering = false;
         self.preview.of = None;
+        if let (Some(name), Some(repository)) = (self.looking_for.take(), &mut self.repository) {
+            repository.tree.filter(|query| query.push_str(&name));
+        }
         self.mark_installed();
         self.refresh_preview();
     }
@@ -991,6 +1060,32 @@ mod tests {
         assert!(text.contains("one: changes in v1.1.0") && text.contains("+new line"), "{text}");
         press(&mut app, "↓");
         assert!(!screen(&mut app).contains("+new line"));
+    }
+
+    #[test]
+    fn searches_and_opens_what_it_finds() {
+        let home = tempfile::tempdir().unwrap();
+        let mut app = app(home.path());
+        press(&mut app, "s");
+        assert!(matches!(&app.take_jobs()[..], [Job::LoadCatalogue]));
+        let listing = |name: &str| Listing {
+            name: name.into(),
+            source: format!("o/r#skills/{name}"),
+            description: format!("About {name}"),
+            ..Listing::default()
+        };
+        app.receive(Message::Catalogue(Ok((vec![listing("one"), listing("two")], None))));
+        press(&mut app, "tw");
+        let text = screen(&mut app);
+        assert!(text.contains("two") && text.contains("o/r#skills/two") && !text.contains("skills/one"), "{text}");
+        press(&mut app, "zz⏎");
+        assert!(app.take_jobs().is_empty() && app.popup.is_some(), "nothing matches");
+        app.popup = None;
+        press(&mut app, "stwo⏎");
+        assert!(matches!(&app.take_jobs()[..], [Job::Open(source)] if source.repo.to_string() == "o/r"));
+        app.receive(Message::Opened(Ok(snapshot(&["one", "two"]))));
+        let text = screen(&mut app);
+        assert!(text.contains("/ two") && !text.contains("  one"), "{text}");
     }
 
     #[test]

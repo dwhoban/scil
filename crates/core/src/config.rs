@@ -5,13 +5,23 @@ use std::{path::PathBuf, sync::LazyLock};
 use etcetera::base_strategy::{BaseStrategy, Xdg};
 use serde::Deserialize;
 
-use crate::{Error, Result, source, store::files::read_optional};
+use crate::{Error, Result, install::agents::Agent, source, store::files::read_optional};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// GitLab servers besides gitlab.com.
     pub gitlab: Vec<GitLabServer>,
+    /// Agents besides the ones scil knows. One with the same id replaces the built-in one.
+    pub agent: Vec<Agent>,
+    /// Where `scil search` looks.
+    pub catalogue: Option<Catalogue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Catalogue {
+    pub url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -59,6 +69,9 @@ fn parse(text: &str) -> Result<Config, String> {
     if let Some(server) = config.gitlab.iter().find(|server| !source::is_host(&server.host)) {
         return Err(format!("{:?} is not a host name, such as gitlab.example.com", server.host));
     }
+    for agent in &config.agent {
+        agent.check()?;
+    }
     Ok(config)
 }
 
@@ -71,9 +84,12 @@ mod tests {
         let config = parse("[[gitlab]]\nhost = \"git.example.com:8443\"\ntoken_env = \"WORK\"").unwrap();
         assert_eq!(config.gitlab[0].token_env.as_deref(), Some("WORK"));
         assert_eq!(parse("").unwrap(), Config::default());
-        for bad in
-            ["[[gitlab]]\nhost = \"https://x.com\"", "[[gitlab]]\nhost = \"x.com\"\ntoken = \"secret\"", "nope = 1"]
-        {
+        for bad in [
+            "[[gitlab]]\nhost = \"https://x.com\"",
+            "[[gitlab]]\nhost = \"x.com\"\ntoken = \"secret\"",
+            "nope = 1",
+            "[[agent]]\nid = \"x\"\nname = \"X\"\nproject = \"../x\"",
+        ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
     }

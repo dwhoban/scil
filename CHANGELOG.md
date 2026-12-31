@@ -5,6 +5,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-31
+
+### Added
+
+- `search` finds skills in a catalogue, and `search --install` installs them. The catalogue is
+  downloaded once a day and searched on your machine. The default one belongs to the
+  [satchel](https://github.com/richardcase/satchel) project; `[catalogue]` in `config.toml` or
+  `--catalogue` names another. `s` searches in the full-screen app.
+- `new` starts a skill and links it. `lint` checks skills against the Agent Skills specification.
+- `bundle` writes a `skills.toml` that lists your skills. `sync` installs what one lists, from a file
+  or a repository, and never removes or changes anything else.
+- `[[agent]]` in `config.toml` adds agents that scil does not know, or corrects ones it does.
+
 ## [0.3.0] - 2026-12-31
 
 ### Added

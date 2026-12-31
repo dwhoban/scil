@@ -9,7 +9,7 @@ use scil_core::{
         self, Action, Options,
         agents::{self, Agent},
     },
-    scope::{Location, Scope, default_scope, locations},
+    scope::{Location, Scope},
     source::SourceSpec,
 };
 use serde::Serialize;
@@ -47,6 +47,13 @@ pub struct AddArgs {
     /// Show what would change without changing it
     #[arg(long)]
     dry_run: bool,
+}
+
+impl AddArgs {
+    /// What `scil add` would do for some skills of one repository, without more options.
+    pub fn new(source: SourceSpec, skills: Vec<String>, scope: ScopeArgs, agents: Vec<String>, dry_run: bool) -> Self {
+        Self { source, skills, all: false, rename: None, tags: vec![], scope, agents, yes: false, copy: false, dry_run }
+    }
 }
 
 #[derive(Serialize)]
@@ -91,7 +98,7 @@ pub async fn run(app: &App, args: &AddArgs) -> Result<ExitCode> {
         }
     }
     crate::tag::check(&args.tags)?;
-    let location = locate(app, args)?;
+    let location = args.scope.target(app, args.yes)?;
     let agents = if named.is_empty() { default_agents(app, args, &location)? } else { named };
 
     if args.copy && !snapshot.repo.is_local() {
@@ -230,22 +237,6 @@ fn choose<'a>(app: &App, args: &AddArgs, snapshot: &'a Snapshot) -> Result<Vec<&
         }
     }
     Ok(chosen)
-}
-
-fn locate(app: &App, args: &AddArgs) -> Result<Location> {
-    let (project, global) = locations(&app.paths.home)?;
-    let default = default_scope(&project, &global);
-    let scope = match args.scope.named() {
-        Some(scope) => scope,
-        None if app.interactive() && !args.yes => {
-            return prompt::scope("Install for this project or globally?", project, global, default);
-        }
-        None => default,
-    };
-    if scope == Scope::Project && project.root == global.root {
-        bail!("your home directory is the global scope; use --global");
-    }
-    Ok(if scope == Scope::Project { project } else { global })
 }
 
 fn print(report: &Report) {

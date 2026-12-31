@@ -1,6 +1,8 @@
 //! Everything scil does, with no terminal UI: finding, fetching, grouping and installing agent skills.
 
 pub mod adopt;
+pub mod bundle;
+pub mod catalogue;
 pub mod config;
 pub mod diff;
 pub mod doctor;
@@ -9,6 +11,7 @@ pub mod error;
 pub mod index;
 pub mod install;
 pub mod library;
+pub mod lint;
 pub mod lock;
 pub mod scope;
 pub mod source;

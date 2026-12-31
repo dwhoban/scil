@@ -27,6 +27,17 @@ pub fn parse(content: &[u8]) -> Frontmatter {
     }
 }
 
+/// The header, or what is wrong with it. For checking skills, so not as forgiving as [`parse`].
+pub fn map(content: &str) -> Result<serde_json::Map<String, Value>, String> {
+    let header =
+        header(content).ok_or("there is no header; start the file with `---` lines around a name and description")?;
+    match serde_saphyr::from_str::<Value>(&header) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) => Err("the header has no `name: value` lines".into()),
+        Err(error) => Err(format!("the header is not valid YAML: {error}")),
+    }
+}
+
 /// The document without its YAML header.
 pub fn body(content: &str) -> &str {
     let content = content.trim_start_matches('\u{feff}');
